@@ -3,7 +3,9 @@ const Student = require('../models/Student');
 const Course = require('../models/Course');
 const Recording = require('../models/Recording');
 const Activity = require('../models/Activity');
+const ActivityLog = require('../models/ActivityLog');
 const memoryCache = require('../utils/cache');
+const { serializeHistoryEntry } = require('../services/activityLogService');
 let SubscriptionPlan;
 try { SubscriptionPlan = require('../models/SubscriptionPlan'); } catch (e) {}
 
@@ -214,33 +216,49 @@ exports.getRecentActivities = async (req, res) => {
       return res.status(200).json(cached);
     }
 
-    const loggedActivities = await Activity.find({})
-      .select('_id type title description adminId actor action courseId moduleId lessonId metadata createdAt')
-      .sort({ createdAt: -1 })
-      .limit(limit)
-      .lean();
-    const activities = loggedActivities.map((act) => ({
-      id: act._id.toString(),
-      _id: act._id.toString(),
-      type: act.type || 'general',
-      title: act.title,
-      description: act.description,
-      adminId: act.adminId ? act.adminId.toString() : null,
-      actor: act.actor ? act.actor.toString() : null,
-      action: act.action || '',
-      courseId: act.courseId ? act.courseId.toString() : null,
-      moduleId: act.moduleId || '',
-      lessonId: act.lessonId || '',
-      metadata: act.metadata || null,
-      timestamp: act.createdAt,
-      createdAt: act.createdAt,
-      timeAgo: formatTimeAgo(act.createdAt),
-    }));
+    const fetchWindow = Math.min(200, limit * 3);
+    const [activityLogs, legacyActivities] = await Promise.all([
+      ActivityLog.find({})
+        .sort({ timestamp: -1, createdAt: -1 })
+        .limit(fetchWindow)
+        .lean()
+        .catch(() => []),
+      Activity.find({})
+        .select('_id type title description adminId actor action courseId moduleId lessonId metadata createdAt')
+        .sort({ createdAt: -1 })
+        .limit(fetchWindow)
+        .lean()
+        .catch(() => []),
+    ]);
+
+    const combined = [
+      ...(activityLogs || []).map(serializeHistoryEntry),
+      ...(legacyActivities || []).map(serializeHistoryEntry),
+    ].sort(
+      (a, b) =>
+        new Date(b.timestamp || b.createdAt).getTime() -
+        new Date(a.timestamp || a.createdAt).getTime()
+    );
+
+    // Deduplicate identical actor+action+description events occurring within 5 minutes
+    const deduplicated = [];
+    const seenRecentBuckets = new Map();
+    for (const item of combined) {
+      const ts = new Date(item.timestamp || item.createdAt).getTime();
+      const bucketKey = `${item.actorId || ''}|${item.actionType}|${item.title}|${item.description}`;
+      const prevTs = seenRecentBuckets.get(bucketKey);
+      if (prevTs !== undefined && Math.abs(prevTs - ts) < 5 * 60 * 1000) {
+        continue;
+      }
+      seenRecentBuckets.set(bucketKey, ts);
+      deduplicated.push(item);
+      if (deduplicated.length >= limit) break;
+    }
 
     const payload = {
       success: true,
-      count: activities.length,
-      data: activities,
+      count: deduplicated.length,
+      data: deduplicated,
     };
 
     memoryCache.set(cacheKey, payload, 30);

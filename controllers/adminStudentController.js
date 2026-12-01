@@ -4,6 +4,7 @@ const User = require('../models/User');
 const TestResult = require('../src/common/models/testResult.model');
 const Course = require('../models/Course');
 const memoryCache = require('../utils/cache');
+const { logAdminEvent } = require('../services/activityLogService');
 
 /**
  * Sync registered student users from User collection into Student collection if missing
@@ -1284,6 +1285,15 @@ async function deleteAdminStudent(req, res) {
       await TestResult.deleteMany({ $or: deleteConditions });
     }
 
+    const deletedName = studentDoc?.name || userDoc?.name || studentDoc?.email || id;
+    void logAdminEvent(req, {
+      actionType: 'student_deleted',
+      category: 'student',
+      title: 'Student deleted',
+      description: `Deleted student "${deletedName}"`,
+      metadata: { studentId: String(id), studentEmail: studentDoc?.email || userDoc?.email || '' },
+    });
+
     return res.status(200).json({
       success: true,
       message: 'Student permanently deleted from database'
@@ -1651,6 +1661,14 @@ async function updateAdminStudent(req, res) {
       console.warn('Notice: Sync to User model failed:', syncErr.message);
     }
 
+    void logAdminEvent(req, {
+      actionType: 'student_updated',
+      category: 'student',
+      title: 'Student updated',
+      description: `Updated student "${updatedStudent.name || updatedStudent.email || id}"`,
+      metadata: { studentId: String(updatedStudent._id), studentEmail: updatedStudent.email || '' },
+    });
+
     // 4. Response: 200 OK with success: true, message, and updatedStudent object
     return res.status(200).json({
       success: true,
@@ -1776,6 +1794,14 @@ async function createAdminStudent(req, res) {
       subscription: subscription ? String(subscription).trim() : 'Free',
       status: normalizedStatus,
       joinedDate: new Date(),
+    });
+
+    void logAdminEvent(req, {
+      actionType: 'student_created',
+      category: 'student',
+      title: 'Student added',
+      description: `Added student "${student.name}" (${student.email})`,
+      metadata: { studentId: String(student._id), studentEmail: student.email },
     });
 
     return res.status(201).json({
@@ -2228,6 +2254,14 @@ async function approveStudent(req, res) {
 
     console.log(`[approveStudent] Admin ${adminEmail} → student ${result.responseStudent.id} | accountStatus: ${matchedAccountStatus}`);
 
+    void logAdminEvent(req, {
+      actionType: matchedAccountStatus === 'Approved' ? 'student_approved' : 'student_status_updated',
+      category: 'student',
+      title: `Student ${matchedAccountStatus.toLowerCase()}`,
+      description: `${matchedAccountStatus} student "${result.responseStudent.name || result.responseStudent.email || id}"`,
+      metadata: { studentId: result.responseStudent.id, accountStatus: matchedAccountStatus },
+    });
+
     return res.status(200).json({
       success: true,
       message: `Student account ${matchedAccountStatus.toLowerCase()} successfully.`,
@@ -2278,6 +2312,14 @@ async function rejectStudent(req, res) {
     }
 
     console.log(`[rejectStudent] Admin ${adminEmail} → student ${result.responseStudent.id} | accountStatus: Rejected`);
+
+    void logAdminEvent(req, {
+      actionType: 'student_rejected',
+      category: 'student',
+      title: 'Student rejected',
+      description: `Rejected student "${result.responseStudent.name || result.responseStudent.email || id}"`,
+      metadata: { studentId: result.responseStudent.id, accountStatus: 'Rejected' },
+    });
 
     return res.status(200).json({
       success: true,

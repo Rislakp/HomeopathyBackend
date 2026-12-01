@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const { resolveProfileImageUrl, normalizeS3Reference } = require('../utils/s3MediaSigner');
+const { logAdminEvent } = require('../services/activityLogService');
 const { signQuestion, signExamQuestions } = require('../utils/signQuestionImages');
 const { signImageForViewer } = require('../utils/mediaImageProxy');
 const pdfParse = require('pdf-parse');
@@ -797,6 +798,21 @@ async function createGrandMockExam(req, res) {
       questions: questionValidation.questions
     });
 
+    const isPublishedExam = String(finalStatus).toLowerCase() === 'published';
+    void logAdminEvent(req, {
+      actionType: isPublishedExam ? 'exam_published' : 'exam_created',
+      category: 'exam',
+      title: isPublishedExam ? 'Exam published' : 'Exam created',
+      description: `${isPublishedExam ? 'Published' : 'Created'} ${finalTestType === 'course_test' ? 'Course Test' : 'Grand Mock Exam'} "${newExam.title}" (${parsedTotalQuestions} questions)`,
+      metadata: {
+        examId: String(newExam._id),
+        examTitle: newExam.title,
+        testType: finalTestType,
+        status: finalStatus,
+        courseName: sanitizedCourseName || '',
+      },
+    });
+
     return res.status(201).json({
       success: true,
       message: 'Exam created successfully.',
@@ -1491,6 +1507,20 @@ async function getAllGrandMocks(req, res) {
         { new: true, runValidators: true }
       );
 
+      const statusUpdatedToPublished =
+        updates.status && String(updates.status).toLowerCase() === 'published';
+      void logAdminEvent(req, {
+        actionType: statusUpdatedToPublished ? 'exam_published' : 'exam_updated',
+        category: 'exam',
+        title: statusUpdatedToPublished ? 'Exam published' : 'Exam updated',
+        description: `${statusUpdatedToPublished ? 'Published' : 'Updated'} exam "${updatedExam?.title || id}"`,
+        metadata: {
+          examId: String(id),
+          examTitle: updatedExam?.title || '',
+          status: updatedExam?.status || '',
+        },
+      });
+
       return res.status(200).json({
         success: true,
         message: 'Grand Mock Exam updated successfully.',
@@ -1539,6 +1569,17 @@ async function deleteGrandMockExam(req, res) {
         } catch (cleanupError) {
           console.warn('[deleteExam] Could not clean up associated test results:', cleanupError.message);
         }
+
+        void logAdminEvent(req, {
+          actionType: 'exam_deleted',
+          category: 'exam',
+          title: 'Exam deleted',
+          description: `Deleted exam "${exam.title || id}"`,
+          metadata: {
+            examId: String(id),
+            examTitle: exam.title || '',
+          },
+        });
 
         return res.status(200).json({
           success: true,

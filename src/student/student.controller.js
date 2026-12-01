@@ -779,6 +779,29 @@ async function startExam(req, res) {
       return sanitized;
     }));
 
+    try {
+      const { logStudentEvent } = require('../../services/activityLogService');
+      const actorId = studentId || req.user?.studentId || req.user?.id || null;
+      void logStudentEvent(req, {
+        actorId: actorId ? String(actorId) : null,
+        actorName: req.user?.name || req.user?.email || '',
+        actorEmail: req.user?.email || '',
+        actionType: 'exam_started',
+        category: 'exam',
+        title: 'Exam started',
+        description: `Started "${exam.title || 'Mock Exam'}"${courseName ? ` (${courseName})` : ''} — Attempt #${currentAttemptNumber}`,
+        dedupeWindowMs: 30000,
+        dedupeKey: `${String(exam._id)}:${currentAttemptNumber}`,
+        metadata: {
+          examId: String(exam._id),
+          examTitle: exam.title || '',
+          testType: exam.testType || '',
+          courseName: courseName || '',
+          attemptNumber: currentAttemptNumber,
+        },
+      });
+    } catch (_) {}
+
     return res.status(200).json({
       success: true,
       data: {
@@ -1124,6 +1147,29 @@ async function submitExam(req, res) {
     const studentTotalAttempts = allCompletedForExam.length;
     const latestScore = allCompletedForExam[0]?.score ?? finalScore;
     const bestScore = allCompletedForExam.reduce((max, r) => (r.score > max ? r.score : max), finalScore);
+
+    try {
+      const { logStudentEvent } = require('../../services/activityLogService');
+      const actorId = studentId || req.user?.studentId || req.user?.id || null;
+      void logStudentEvent(req, {
+        actorId: actorId ? String(actorId) : null,
+        actorName: req.user?.name || req.user?.email || '',
+        actorEmail: req.user?.email || '',
+        actionType: 'exam_submitted',
+        category: 'exam',
+        title: 'Exam submitted',
+        description: `Submitted "${exam.title || 'Mock Exam'}" — Score: ${finalScore}/${totalMarks} (${percentage}%)`,
+        metadata: {
+          examId: String(exam._id),
+          examTitle: exam.title || '',
+          testType: exam.testType || '',
+          score: finalScore,
+          totalMarks,
+          percentage,
+          attemptNumber: testResult.attemptNumber || studentTotalAttempts,
+        },
+      });
+    } catch (_) {}
 
     return res.status(201).json({
       success: true,
