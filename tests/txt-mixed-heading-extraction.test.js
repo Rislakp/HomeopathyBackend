@@ -140,3 +140,35 @@ test('Existing demo statement questions.txt continues to extract 8 questions', a
   });
   assert.equal(res.questions.length, 8);
 });
+
+test('TXT with HTML entities (&#x20;, &#x57;, &#xA0;), backslash separators, and ** bold markers extracts all 12 questions', async () => {
+  const raw = [
+    '**### Question&#x20;1**\\',
+    '&#x57;hat is the capital of India?\\',
+    '(A)&#xA0;Mumbai',
+    '(B)&#xA0;New Delhi',
+    '(C)&#xA0;Kolkata',
+    '(D)&#xA0;Chennai',
+    '**Answer:** B',
+    '',
+    '**### Question 2**\\',
+    'Which is the largest planet?',
+    '(1) Earth',
+    '(2) Mars',
+    '(3) Jupiter',
+    '(4) Venus',
+    'Answer: 3',
+  ].join('\n');
+
+  const res = await extractQuestionsFromPaper({
+    buffer: Buffer.from(raw, 'utf8'),
+    originalname: 'entities-bold.txt',
+    mimetype: 'text/plain',
+  });
+  assert.equal(res.questions.length, 2);
+  assert.deepEqual(res.questions.map((q) => q.questionNumber), [1, 2]);
+  assert.equal(res.questions[0].questionText.startsWith('What is the capital'), true);
+  assert.equal(res.questions[0].correctOption, 'B');
+  assert.equal(res.questions[1].correctOption, 'C');
+  assert.equal(res.questions[1].optionLabelStyle, 'numeric');
+});

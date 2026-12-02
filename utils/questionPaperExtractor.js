@@ -1146,15 +1146,22 @@ function classifyStructuredStem(lines, fullStemText) {
   }
 
   // 3. Statement & Assumption / Conclusion / Argument
-  const mainStmtMatch = joined.match(/(?:^|\n)\s*(?:[•\-*]\s*)?Statement\s*[:\-]\s*([\s\S]+?)(?=\n\s*(Assumptions?|Conclusions?|Arguments?)\s*[:\-])/i);
+  const mainStmtMatch = joined.match(/(?:^|\n)\s*(?:[•\-*]\s*)?Statement\s*[:\-]\s*([\s\S]+?)(?=\n\s*(Assumptions?|Conclusions?|Arguments?)(?:\s+(?:I|II|III|IV|1|2|3|4))?\s*[:\-])/i);
   if (mainStmtMatch) {
     const headingWord = mainStmtMatch[2].toLowerCase();
     const qType = headingWord.startsWith('assumption')
       ? 'statement_assumption'
       : (headingWord.startsWith('conclusion') ? 'statement_conclusion' : 'statement_argument');
-    const subStartIdx = joined.indexOf(mainStmtMatch[2], mainStmtMatch.index + mainStmtMatch[1].length);
-    const subSection = joined.slice(subStartIdx + mainStmtMatch[2].length).replace(/^\s*[:\-]\s*/, '').trim();
-    const subItems = parseRomanSubItems(subSection);
+    const subStartIdx = mainStmtMatch.index + mainStmtMatch[0].length;
+    const subSection = joined.slice(subStartIdx).trim();
+    let subItems = parseRomanSubItems(subSection);
+    if (subItems.length === 0) {
+      const inlineRe = /(?:^|\n)\s*(?:Assumptions?|Conclusions?|Arguments?)\s+(I|II|III|IV|V|[1-5])\s*[:\-]\s*([^\n]+)/gi;
+      let m;
+      while ((m = inlineRe.exec(subSection)) !== null) {
+        subItems.push({ label: m[1].toUpperCase(), text: m[2].trim() });
+      }
+    }
     const introIdx = joined.indexOf(mainStmtMatch[0]);
     const introText = introIdx > 0 ? joined.slice(0, introIdx).trim() : '';
     if (subItems.length >= 1) {
@@ -1261,7 +1268,21 @@ function classifyStructuredStem(lines, fullStemText) {
     };
   }
 
-  // 6. Standard MCQ
+  // 6. Image-Based (when Image Caption / Diagram marker is present in text)
+  const imgCaptionMatch = joined.match(/(?:^|\n)\s*Image\s*Caption\s*[:\-]\s*([^\n]+)/i);
+  if (imgCaptionMatch) {
+    const caption = imgCaptionMatch[1].trim();
+    const stemWithoutCaption = joined.replace(imgCaptionMatch[0], '').trim() || 'Identify the image shown:';
+    return {
+      questionType: 'image_based',
+      questionText: stemWithoutCaption,
+      questionData: { imageCaption: caption },
+      passage: null,
+      ambiguousStructure: true,
+    };
+  }
+
+  // 7. Standard MCQ
   return {
     questionType: 'standard_mcq',
     questionText: fullStemText,
@@ -1771,9 +1792,36 @@ async function extractQuestionsFromPaper(file, options = {}) {
     return buildExtractionResult(questions, { documentType: 'spreadsheet', totalPages: 1, ignoredNoiseCount: 0 });
   }
 
+function normalizePlainTextInput(rawText) {
+  let text = String(rawText || '');
+  text = text
+    .replace(/&#x([0-9a-fA-F]+);/gi, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\u00A0/g, ' ')
+    .replace(/\r\n/g, '\n')
+    .replace(/\\+\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/[ \t]*\\+$/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*\*/g, '');
+  return text;
+}
+
   // 2. Plain text / TXT
   if (fileName.endsWith('.txt')) {
-    const rawText = buffer.toString('utf8');
+    const rawText = normalizePlainTextInput(buffer.toString('utf8'));
     const questions = await extractFromCleanedTextOrAi(rawText, { useAi });
     return buildExtractionResult(questions, { documentType: 'text', totalPages: 1, ignoredNoiseCount: 0 });
   }
