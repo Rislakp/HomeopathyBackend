@@ -11,6 +11,20 @@ const {
 const { resolveProfileImageUrl } = require('../../utils/s3MediaSigner');
 const { signQuestion, signExamQuestions } = require('../../utils/signQuestionImages');
 const { signImageForViewer } = require('../../utils/mediaImageProxy');
+const {
+  validateAndSanitizeQuestion,
+  signQuestionMediaLinks,
+  mergeQuestionUpdate,
+  mergeExamQuestionsWithExisting,
+  applyValidatedQuestionToSubDoc,
+  validateExamPublishReadiness,
+  isQuestionPublishReady,
+  isExtractionTrackedQuestion,
+  enforceCreateExtractionApproval,
+  createExtractionProvenanceSession,
+  verifyAndBindExtractionProvenance,
+} = require('../../utils/examQuestionFormats');
+const ExtractionSession = require('../../models/ExtractionSession');
 try { require('../../models/Course'); } catch (e) {}
 
 /**
@@ -71,91 +85,6 @@ async function resolveCourseAndModuleNames(exam) {
 }
 
 /**
- * Helper to validate and sanitize a single question object.
- * Supports multi-format fields: passage (String), imageUrl (String), tableData (JSON/Array).
- * Returns { valid: boolean, error?: string, question?: object }
- */
-function validateAndSanitizeQuestion(q, index = 0) {
-  if (!q || typeof q !== 'object') {
-    return { valid: false, error: `Question at index ${index} must be an object.` };
-  }
-
-  const rawQuestionText = q.questionText || q.text;
-  if (!rawQuestionText || typeof rawQuestionText !== 'string' || !rawQuestionText.trim()) {
-    return { valid: false, error: `Question ${index + 1} is missing a valid questionText.` };
-  }
-
-  if (!q.options || typeof q.options !== 'object') {
-    return { valid: false, error: `Question ${index + 1} is missing valid options.` };
-  }
-
-  const sanitizedOptions = {};
-  for (const opt of ['A', 'B', 'C', 'D']) {
-    const val = q.options[opt];
-    if (val === undefined || val === null || String(val).trim() === '') {
-      return { valid: false, error: `Question ${index + 1} is missing option ${opt}.` };
-    }
-    sanitizedOptions[opt] = String(val).trim();
-  }
-
-  const rawCorrect = q.correctOption !== undefined ? q.correctOption : q.correctAnswer;
-  const normalizedCorrect = rawCorrect ? String(rawCorrect).trim().toUpperCase() : '';
-  if (!['A', 'B', 'C', 'D'].includes(normalizedCorrect)) {
-    return { valid: false, error: `Question ${index + 1} must have correctOption as 'A', 'B', 'C', or 'D'.` };
-  }
-
-  const sanitizedQuestion = {
-    questionText: rawQuestionText.trim(),
-    options: sanitizedOptions,
-    correctOption: normalizedCorrect,
-    passage: null,
-    imageUrl: null,
-    tableData: null
-  };
-
-  if (q._id && mongoose.Types.ObjectId.isValid(q._id)) {
-    sanitizedQuestion._id = q._id;
-  }
-
-  // passage (optional String)
-  if (q.passage !== undefined && q.passage !== null && q.passage !== '') {
-    if (typeof q.passage !== 'string') {
-      return { valid: false, error: `Question ${index + 1}: passage must be a string.` };
-    }
-    sanitizedQuestion.passage = q.passage.trim();
-  }
-
-  // imageUrl (optional String)
-  const rawImageUrl = (q.imageUrl !== undefined && q.imageUrl !== null && q.imageUrl !== '')
-    ? q.imageUrl
-    : (q.image_url || q.image || q.questionImage || q.imgUrl);
-
-  if (rawImageUrl !== undefined && rawImageUrl !== null && rawImageUrl !== '') {
-    if (typeof rawImageUrl !== 'string') {
-      return { valid: false, error: `Question ${index + 1}: imageUrl must be a string.` };
-    }
-    sanitizedQuestion.imageUrl = rawImageUrl.trim();
-  }
-
-  // tableData (optional JSON/Array structure)
-  if (q.tableData !== undefined && q.tableData !== null && q.tableData !== '') {
-    if (typeof q.tableData === 'string') {
-      try {
-        sanitizedQuestion.tableData = JSON.parse(q.tableData);
-      } catch (e) {
-        return { valid: false, error: `Question ${index + 1}: tableData must be a valid JSON or Array structure.` };
-      }
-    } else if (Array.isArray(q.tableData) || typeof q.tableData === 'object') {
-      sanitizedQuestion.tableData = q.tableData;
-    } else {
-      return { valid: false, error: `Question ${index + 1}: tableData must be a JSON object or Array.` };
-    }
-  }
-
-  return { valid: true, question: sanitizedQuestion };
-}
-
-/**
  * Helper to validate an array of question objects.
  */
 function validateAndSanitizeQuestions(questions) {
@@ -186,52 +115,28 @@ async function extractMCQs(req, res) {
       return res.status(400).json({ success: false, message: "No file uploaded." });
     }
 
+    const { extractQuestionsFromPaper } = require('../../utils/questionPaperExtractor');
     const fileName = (file.originalname || '').toLowerCase();
-    const buffer = file.buffer;
-    let questions = [];
-
-    // A. Handle Excel & CSV Files
-    if (fileName.endsWith('.xlsx') || fileName.endsWith('.xls') || fileName.endsWith('.csv')) {
-      const workbook = xlsx.read(buffer, { type: 'buffer' });
-      const sheetName = workbook.SheetNames[0];
-      const rawRows = xlsx.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' });
-
-      questions = rawRows.map((row) => {
-        // Safe key lookup (case-insensitive)
-        const getVal = (keys) => {
-          const foundKey = Object.keys(row).find(k => keys.includes(k.trim().toLowerCase()));
-          return foundKey ? String(row[foundKey]).trim() : '';
-        };
-
-        return {
-          questionText: getVal(['question', 'questiontext', 'question text', 'q']),
-          options: {
-            A: getVal(['optiona', 'option a', 'a']),
-            B: getVal(['optionb', 'option b', 'b']),
-            C: getVal(['optionc', 'option c', 'c']),
-            D: getVal(['optiond', 'option d', 'd']),
-          },
-          correctOption: (getVal(['correctoption', 'correct option', 'answer', 'correct answer']) || 'A').toUpperCase().charAt(0)
-        };
-      }).filter(q => q.questionText !== ''); // Filter empty rows
-    } 
-    // B. Handle Image Files (OCR)
-    else if (fileName.match(/\.(png|jpg|jpeg|webp)$/i)) {
-      const { data: { text } } = await Tesseract.recognize(buffer, 'eng');
-      questions = parseRawTextToMCQs(text);
-    } 
-    // C. Handle PDF Files
-    else if (fileName.endsWith('.pdf')) {
-      const pdfData = await pdfParse(buffer);
-      questions = parseRawTextToMCQs(pdfData.text);
-    } else {
+    if (!fileName.match(/\.(pdf|docx|png|jpg|jpeg|webp|csv|xlsx|xls|txt)$/i)) {
       return res.status(400).json({ success: false, message: "Unsupported file extension." });
     }
 
+    const useAi = req.body?.useAi !== 'false' && req.query?.useAi !== 'false';
+    const result = await extractQuestionsFromPaper(file, { useAi });
+    const provenance = await createExtractionProvenanceSession({
+      questions: result.questions,
+      user: req.user,
+      fileName: file.originalname,
+      ExtractionSession,
+    });
+
     return res.status(200).json({
       success: true,
-      message: `Successfully extracted ${questions.length} MCQs.`,
-      questions
+      message: `Successfully extracted ${provenance.questions.length} MCQs.`,
+      extractionSessionId: provenance.extractionSessionId,
+      questions: provenance.questions,
+      extractionSummary: result.extractionSummary,
+      warnings: result.warnings,
     });
   } catch (error) {
     console.error("Extraction Error:", error);
@@ -260,6 +165,14 @@ function normalizeTestType(input) {
   return 'grand_mock';
 }
 
+function normalizeExamStatus(input, defaultStatus = 'Published') {
+  if (input === undefined || input === null || String(input).trim() === '') return defaultStatus;
+  const normalized = String(input).trim().toLowerCase();
+  if (normalized === 'draft') return 'Draft';
+  if (normalized === 'published') return 'Published';
+  return null;
+}
+
 /**
  * POST /api/exams/grand-mock
  * Saves verified exam document to database.
@@ -279,8 +192,17 @@ async function createGrandMockExam(req, res) {
       negativeMarkPenalty,
       durationMinutes,
       totalQuestions,
-      questions
+      questions,
+      status
     } = req.body;
+
+    const finalStatus = normalizeExamStatus(status);
+    if (!finalStatus) {
+      return res.status(400).json({
+        success: false,
+        message: 'status must be either Draft or Published.'
+      });
+    }
 
     const sanitizedCourseId = (courseId !== undefined && courseId !== null && String(courseId).trim() !== '')
       ? String(courseId).trim()
@@ -339,11 +261,31 @@ async function createGrandMockExam(req, res) {
       }
     }
 
-    const questionValidation = validateAndSanitizeQuestions(questions);
+    const provenanceRes = await verifyAndBindExtractionProvenance(questions, {
+      extractionSessionId: req.body?.extractionSessionId,
+      ExtractionSession,
+    });
+    if (!provenanceRes.valid) {
+      return res.status(400).json({
+        success: false,
+        message: provenanceRes.error
+      });
+    }
+
+    const questionValidation = validateAndSanitizeQuestions(provenanceRes.questions);
     if (!questionValidation.valid) {
       return res.status(400).json({
         success: false,
         message: questionValidation.error
+      });
+    }
+
+    const sanitizedQuestions = enforceCreateExtractionApproval(questionValidation.questions);
+    const publishCheck = validateExamPublishReadiness(sanitizedQuestions, finalStatus);
+    if (!publishCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        message: publishCheck.error
       });
     }
 
@@ -384,6 +326,7 @@ async function createGrandMockExam(req, res) {
     const newExam = await Exam.create({
       title: title.trim(),
       testType: finalTestType,
+      status: finalStatus,
       courseId: sanitizedCourseId,
       moduleId: sanitizedModuleId,
       courseName: sanitizedCourseName,
@@ -393,7 +336,7 @@ async function createGrandMockExam(req, res) {
       negativeMarkPenalty: parsedNegMark,
       durationMinutes: parsedDuration,
       totalQuestions: parsedTotalQuestions,
-      questions: questionValidation.questions
+      questions: sanitizedQuestions
     });
 
     return res.status(201).json({
@@ -655,19 +598,13 @@ async function getGrandMockById(req, res) {
     const metrics = computeExamAttemptMetrics(exam, resultsForExam);
 
     const formattedQuestions = await Promise.all(
-      (exam.questions || []).map(async (q) => {
-        const rawImg = q.imageUrl || q.image || q.questionImage || q.imgUrl;
-        if (typeof rawImg === 'string' && rawImg.trim()) {
-          const signed = await signImageForViewer(rawImg.trim(), req.user);
-          return {
-            ...q,
-            imageUrl: signed,
-            image: signed,
-            questionImage: signed,
-          };
-        }
-        return q;
-      })
+      (exam.questions || []).map(async (q) => signQuestionMediaLinks({
+        ...q,
+        questionType: q.questionType || 'standard_mcq',
+        questionData: q.questionData || null,
+        imageCaption: q.imageCaption || null,
+        optionImages: q.optionImages || null,
+      }, (url) => signImageForViewer(url, req.user)))
     );
 
     const formattedExam = {
@@ -746,6 +683,13 @@ async function updateGrandMockExam(req, res) {
     const updates = {};
 
     if (req.body.title !== undefined) updates.title = req.body.title.trim();
+    if (req.body.status !== undefined) {
+      const normalizedStatus = normalizeExamStatus(req.body.status, null);
+      if (!normalizedStatus) {
+        return res.status(400).json({ success: false, message: 'status must be either Draft or Published.' });
+      }
+      updates.status = normalizedStatus;
+    }
     if (req.body.testType !== undefined && req.body.testType !== null && req.body.testType !== '') {
       updates.testType = normalizeTestType(req.body.testType);
     }
@@ -800,7 +744,14 @@ async function updateGrandMockExam(req, res) {
     }
 
     if (req.body.questions !== undefined) {
-      const questionValidation = validateAndSanitizeQuestions(req.body.questions);
+      const mergedRes = mergeExamQuestionsWithExisting(exam.questions, req.body.questions);
+      if (!mergedRes.valid) {
+        return res.status(400).json({
+          success: false,
+          message: mergedRes.error
+        });
+      }
+      const questionValidation = validateAndSanitizeQuestions(mergedRes.questions);
       if (!questionValidation.valid) {
         return res.status(400).json({
           success: false,
@@ -811,6 +762,16 @@ async function updateGrandMockExam(req, res) {
       if (!updates.totalQuestions && !req.body.totalQuestions) {
         updates.totalQuestions = questionValidation.questions.length;
       }
+    }
+
+    const effectiveStatus = updates.status || normalizeExamStatus(exam.status);
+    const questionsForPublishCheck = updates.questions || exam.questions;
+    const publishCheck = validateExamPublishReadiness(questionsForPublishCheck, effectiveStatus);
+    if (!publishCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        message: publishCheck.error
+      });
     }
 
     if (Object.keys(updates).length === 0) {
@@ -912,6 +873,13 @@ async function addQuestionToExam(req, res) {
       return res.status(400).json({ success: false, message: validation.error });
     }
 
+    if (normalizeExamStatus(exam.status) === 'Published' && !isQuestionPublishReady(validation.question)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot add an unapproved or flagged extracted question to a Published exam.',
+      });
+    }
+
     exam.questions.push(validation.question);
     exam.totalQuestions = exam.questions.length;
     await exam.save();
@@ -951,22 +919,21 @@ async function updateQuestionInExam(req, res) {
       return res.status(404).json({ success: false, message: 'Question not found in exam.' });
     }
 
-    const mergedInput = {
-      ...qSubDoc.toObject(),
-      ...req.body
-    };
+    const mergedInput = mergeQuestionUpdate(qSubDoc.toObject(), req.body);
 
     const validation = validateAndSanitizeQuestion(mergedInput);
     if (!validation.valid) {
       return res.status(400).json({ success: false, message: validation.error });
     }
 
-    qSubDoc.questionText = validation.question.questionText;
-    qSubDoc.options = validation.question.options;
-    qSubDoc.correctOption = validation.question.correctOption;
-    qSubDoc.passage = validation.question.passage;
-    qSubDoc.imageUrl = validation.question.imageUrl;
-    qSubDoc.tableData = validation.question.tableData;
+    if (normalizeExamStatus(exam.status) === 'Published' && !isQuestionPublishReady(validation.question)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Edited extracted question must be re-approved before saving to a Published exam.',
+      });
+    }
+
+    applyValidatedQuestionToSubDoc(qSubDoc, validation.question);
 
     await exam.save();
 
@@ -978,6 +945,74 @@ async function updateQuestionInExam(req, res) {
   } catch (error) {
     console.error('Error updating question in exam:', error);
     return res.status(500).json({ success: false, message: 'Failed to update question in exam.', error: error.message });
+  }
+}
+
+async function reviewExamQuestion(req, res) {
+  try {
+    const { id, questionId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id) || !mongoose.Types.ObjectId.isValid(questionId)) {
+      return res.status(400).json({ success: false, message: 'Invalid Exam ID or Question ID format.' });
+    }
+
+    const role = (req.user?.role || '').toLowerCase().trim();
+    if (!['admin', 'superadmin'].includes(role)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Admin role required to review questions.' });
+    }
+
+    const exam = await Exam.findById(id);
+    if (!exam) {
+      return res.status(404).json({ success: false, message: 'Grand Mock Exam not found.' });
+    }
+
+    const qSubDoc = exam.questions.id(questionId);
+    if (!qSubDoc) {
+      return res.status(404).json({ success: false, message: 'Question not found in exam.' });
+    }
+
+    const approved = req.body?.approved !== false;
+    const reviewerId = String(req.user?.id || req.user?._id || req.user?.email || role).trim();
+    const existingObj = qSubDoc.toObject();
+    if (existingObj.extractionSessionId && (mongoose.connection?.readyState === 1 || ExtractionSession.findOne !== mongoose.Model.findOne)) {
+      const session = await ExtractionSession.findOne({ extractionSessionId: existingObj.extractionSessionId });
+      if (!session || (session.expiresAt && new Date(session.expiresAt) <= new Date())) {
+        return res.status(400).json({ success: false, message: 'Extraction session is missing or expired for this question.' });
+      }
+      const matchedItem = Array.isArray(session.items)
+        ? session.items.find((item) => item.extractedQuestionId === existingObj.extractedQuestionId)
+        : null;
+      if (!matchedItem || matchedItem.invalidated) {
+        return res.status(400).json({ success: false, message: 'Extraction record is mismatched or invalidated.' });
+      }
+    }
+    const mergedInput = mergeQuestionUpdate(existingObj, {
+      ...req.body,
+      isExtracted: isExtractionTrackedQuestion(existingObj) ? true : req.body?.isExtracted,
+      approved,
+      needsReview: approved ? false : true,
+      reviewReasons: approved ? [] : (req.body?.reviewReasons ?? existingObj.reviewReasons ?? ['flagged_in_review']),
+      uncertainFields: approved ? [] : (req.body?.uncertainFields ?? existingObj.uncertainFields ?? []),
+    });
+
+    const validation = validateAndSanitizeQuestion(mergedInput);
+    if (!validation.valid) {
+      return res.status(400).json({ success: false, message: validation.error });
+    }
+
+    validation.question.reviewedBy = reviewerId;
+    validation.question.reviewedAt = new Date();
+    applyValidatedQuestionToSubDoc(qSubDoc, validation.question);
+
+    await exam.save();
+
+    return res.status(200).json({
+      success: true,
+      message: approved ? 'Question reviewed and approved.' : 'Question flagged for review.',
+      question: await signQuestion(qSubDoc, req.user)
+    });
+  } catch (error) {
+    console.error('Error reviewing question in exam:', error);
+    return res.status(500).json({ success: false, message: 'Failed to review question in exam.', error: error.message });
   }
 }
 
@@ -1037,6 +1072,7 @@ module.exports = {
   deleteExam,
   addQuestionToExam,
   updateQuestionInExam,
+  reviewExamQuestion,
   deleteQuestionFromExam,
   getAdminExamResults,
   validateAndSanitizeQuestion,

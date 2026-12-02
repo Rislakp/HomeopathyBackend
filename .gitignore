@@ -26,4 +26,5 @@ override.tf.json
 # Backups and Scratch dumps
 backups/
 scratch/*.json
+eng.traineddata
 

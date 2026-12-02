@@ -195,6 +195,7 @@ app.use((req, res, next) => {
   const url = (req.originalUrl || req.url || '').toLowerCase();
   const isUploadRoute =
     url.includes('/upload') ||
+    url.includes('/extract-mcqs') ||
     url.includes('/recording') ||
     url.includes('/live-record') ||
     url.includes('/demo-video') ||

@@ -20,6 +20,8 @@ const IMAGE_FIELDS = new Set([
   'imageUrl', 'image', 'questionImage', 'imgUrl', 'profileImage', 'avatar',
   'optionImage', 'explanationImage', 'thumbnail', 'thumbnailUrl', 'bannerImage', 'photo', 'photoUrl',
 ]);
+const NESTED_IMAGE_CONTAINERS = new Set(['optionImages', 'option_images', 'optionMedia', 'attachments']);
+const NESTED_IMAGE_VALUE_KEYS = new Set(['url', 'imageUrl', 'image_url', 'src', 'A', 'B', 'C', 'D', 'a', 'b', 'c', 'd']);
 const MAX_DEPTH = 14;
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)(?:[?#&]|$)/i;
 // Signed links (proxy, CloudFront, S3) are signed again too: a signed link that
@@ -44,19 +46,22 @@ function storedImageKey(value, isImageField) {
   return isSafeImageKey(key) ? key : '';
 }
 
-async function signImagesDeep(value, viewer, depth = 0) {
+async function signImagesDeep(value, viewer, depth = 0, inNestedImageContainer = false) {
   if (!value || typeof value !== 'object' || depth > MAX_DEPTH) return value;
   if (Array.isArray(value)) {
     return Promise.all(value.map((item) => (typeof item === 'string'
-      ? signString(item, viewer, false)
-      : signImagesDeep(item, viewer, depth + 1))));
+      ? signString(item, viewer, inNestedImageContainer)
+      : signImagesDeep(item, viewer, depth + 1, inNestedImageContainer))));
   }
   const out = {};
   await Promise.all(Object.keys(value).map(async (key) => {
     const field = value[key];
+    const isImageField = IMAGE_FIELDS.has(key) || (inNestedImageContainer && NESTED_IMAGE_VALUE_KEYS.has(key));
+    const childInContainer = NESTED_IMAGE_CONTAINERS.has(key) ||
+      (inNestedImageContainer && ['A', 'B', 'C', 'D', 'a', 'b', 'c', 'd'].includes(key));
     out[key] = typeof field === 'string'
-      ? (UPLOAD_FIELDS.has(key) ? field : await signString(field, viewer, IMAGE_FIELDS.has(key)))
-      : await signImagesDeep(field, viewer, depth + 1);
+      ? (UPLOAD_FIELDS.has(key) ? field : await signString(field, viewer, isImageField))
+      : await signImagesDeep(field, viewer, depth + 1, childInContainer);
   }));
   return out;
 }

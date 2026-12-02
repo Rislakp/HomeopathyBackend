@@ -1,15 +1,27 @@
+const { resolveQuestionNumber } = require('../../utils/examQuestionFormats');
+
 const ANSWER_FIELD_NAMES = new Set([
   'answer',
   'answerkey',
+  'approved',
   'correctanswer',
   'correctanswertext',
   'correctoption',
   'correctoptiontext',
   'explanation',
+  'extractionconfidence',
+  'extractionsessionid',
+  'extractedquestionid',
   'iscorrect',
+  'isextracted',
+  'needsreview',
   'rationale',
+  'reviewreasons',
+  'reviewedby',
+  'reviewedat',
   'solution',
   'solutions',
+  'uncertainfields',
 ]);
 
 function sanitizeQuestionForStudent(question) {
@@ -127,8 +139,9 @@ function evaluateSubmittedAnswers(questions, answers, marksPerQuestion, negative
     }
 
     const status = !isAttempted ? 'unanswered' : (isCorrect ? 'correct' : 'wrong');
-    return {
+    const answerEntry = {
       questionId: question?._id || null,
+      questionNumber: resolveQuestionNumber(question, index),
       questionText: question?.questionText || '',
       options: question?.options || {},
       selectedOption,
@@ -140,6 +153,14 @@ function evaluateSubmittedAnswers(questions, answers, marksPerQuestion, negative
       isCorrect,
       status,
     };
+    if (question?.questionType) answerEntry.questionType = question.questionType;
+    if (question?.questionData) answerEntry.questionData = question.questionData;
+    if (question?.passage) answerEntry.passage = question.passage;
+    if (question?.imageUrl) answerEntry.imageUrl = question.imageUrl;
+    if (question?.imageCaption) answerEntry.imageCaption = question.imageCaption;
+    if (question?.optionImages) answerEntry.optionImages = question.optionImages;
+    if (question?.tableData) answerEntry.tableData = question.tableData;
+    return answerEntry;
   });
 
   const totalQuestions = questionList.length;

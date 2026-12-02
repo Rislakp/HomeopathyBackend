@@ -17,6 +17,8 @@ const {
   buildStudentPublishedExamClause,
 } = require('../../utils/examCourseAssignment');
 const { resolveProfileImageUrl } = require('../../utils/s3MediaSigner');
+const { signImageForViewer } = require('../../utils/mediaImageProxy');
+const { signQuestionMediaLinks, resolveQuestionNumber } = require('../../utils/examQuestionFormats');
 try { require('../../models/Course'); } catch (e) {}
 
 /**
@@ -127,23 +129,36 @@ function getQuestionCorrectOption(question) {
   return normalizeOptionKey(rawCorrectAnswer, question.options) || rawCorrectAnswer.toString().toUpperCase();
 }
 
-async function formatQuestionWithAnswerKey(question) {
+async function formatQuestionWithAnswerKey(question, viewer = { role: 'student' }) {
   const correctOption = getQuestionCorrectOption(question);
   const correctOptionText = question && question.options && correctOption
     ? (question.options[correctOption] || null)
     : null;
 
-  const rawImg = question?.imageUrl || question?.image || question?.questionImage || question?.imgUrl;
-  let resolvedImageUrl = rawImg || null;
-  if (typeof rawImg === 'string' && rawImg.trim()) {
-    resolvedImageUrl = await resolveProfileImageUrl(rawImg.trim());
-  }
+  const {
+    approved,
+    isExtracted,
+    needsReview,
+    reviewReasons,
+    extractionConfidence,
+    uncertainFields,
+    ...publicQuestionFields
+  } = (question && typeof question === 'object' ? question : {});
+
+  const effectiveViewer = viewer || { role: 'student' };
+  const signedQuestion = await signQuestionMediaLinks(
+    {
+      ...publicQuestionFields,
+      questionType: publicQuestionFields.questionType || 'standard_mcq',
+      questionData: publicQuestionFields.questionData || null,
+      imageCaption: publicQuestionFields.imageCaption || null,
+      optionImages: publicQuestionFields.optionImages || null,
+    },
+    (url) => signImageForViewer(url, effectiveViewer)
+  );
 
   return {
-    ...question,
-    imageUrl: resolvedImageUrl,
-    image: resolvedImageUrl,
-    questionImage: resolvedImageUrl,
+    ...signedQuestion,
     correctOption,
     correctAnswer: correctOption,
     correctOptionText,
@@ -767,16 +782,11 @@ async function startExam(req, res) {
     const { courseName, moduleName, canonicalCourseId } = await resolveCourseAndModuleNames(exam);
 
     // Sanitize questions to prevent cheating - completely remove `correctOption` and resolve image presigned URLs
+    const viewer = req.user || { role: 'student' };
     const sanitizedQuestions = await Promise.all((exam.questions || []).map(async (q) => {
       const sanitized = sanitizeQuestionForStudent(q);
-      const rawImg = sanitized.imageUrl || sanitized.image || sanitized.questionImage || sanitized.imgUrl;
-      if (typeof rawImg === 'string' && rawImg.trim()) {
-        const signed = await resolveProfileImageUrl(rawImg.trim());
-        sanitized.imageUrl = signed;
-        sanitized.image = signed;
-        sanitized.questionImage = signed;
-      }
-      return sanitized;
+      if (!sanitized.questionType) sanitized.questionType = 'standard_mcq';
+      return signQuestionMediaLinks(sanitized, (url) => signImageForViewer(url, viewer));
     }));
 
     return res.status(200).json({
@@ -999,10 +1009,10 @@ async function submitExam(req, res) {
             attempts:             completedCount,
             latestScore:          mostRecent.score,
             bestScore:            bestScore,
-            answers:              mostRecent.answers || [],
+            answers:              await Promise.all((mostRecent.answers || []).map((ans) => signQuestionMediaLinks(ans, (url) => signImageForViewer(url, req.user || { role: 'student' })))),
             examInfo: {
               ...exam,
-              questions: await Promise.all((exam.questions || []).map(formatQuestionWithAnswerKey))
+              questions: await Promise.all((exam.questions || []).map((q) => formatQuestionWithAnswerKey(q, req.user)))
             },
             createdAt:            mostRecent.createdAt
           }
@@ -1165,10 +1175,10 @@ async function submitExam(req, res) {
         attemptStatus:        'completed',
         hasAttempted:         true,
         isCompleted:          true,
-        answers:              processedAnswers,
+        answers:              await Promise.all((processedAnswers || []).map((ans) => signQuestionMediaLinks(ans, (url) => signImageForViewer(url, req.user || { role: 'student' })))),
         examInfo: {
           ...exam,
-          questions: await Promise.all(exam.questions.map(formatQuestionWithAnswerKey))
+          questions: await Promise.all((exam.questions || []).map((q) => formatQuestionWithAnswerKey(q, req.user)))
         },
         createdAt:            testResult.createdAt
       }
@@ -1239,7 +1249,10 @@ async function getStudentResults(req, res) {
       return res.status(pErr.statusCode || 400).json({ success: false, message: pErr.message });
     }
 
-    const resultFilter = { studentId: { $in: candidateIds } };
+    const resultFilter = {
+      studentId: { $in: candidateIds },
+      status: { $in: ['Completed', 'Attempted'] },
+    };
     if (matchingExamIds !== null) {
       resultFilter.examId = { $in: matchingExamIds.map(id => new mongoose.Types.ObjectId(id)) };
     }
@@ -1248,18 +1261,25 @@ async function getStudentResults(req, res) {
     const [totalResults, results] = await Promise.all([
       TestResult.countDocuments(resultFilter),
       TestResult.find(resultFilter)
-        .populate('examId', 'title testType courseId moduleId courseName moduleName marksPerQuestion negativeMark negativeMarkPenalty durationMinutes totalQuestions questions courses courseIds assignedCourses assignedCourseIds')
+        .populate('examId', 'title status testType courseId moduleId courseName moduleName marksPerQuestion negativeMark negativeMarkPenalty durationMinutes totalQuestions questions courses courseIds assignedCourses assignedCourseIds')
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
         .lean()
     ]);
 
-    // Batch resolve course access and course names (replaces two N+1 loops)
+    // Batch resolve course access, completion status, ownership, and course names
+    const candidateIdSet = new Set(candidateIds.map((cid) => cid.toString()));
     const courseAccessResults = await Promise.all(
       results.map(async (r) => {
-        if (!r.examId) return false;
+        if (!r || !r.examId) return false;
+        if (!['Completed', 'Attempted'].includes(r.status)) return false;
+        if (r.studentId) {
+          const rStuId = r.studentId._id ? r.studentId._id.toString() : r.studentId.toString();
+          if (!candidateIdSet.has(rStuId)) return false;
+        }
         const exam = r.examId;
+        if (!isPublishedForStudents(exam)) return false;
         if (normalizeTestType(exam.testType) === 'course_test') {
           const assignedCourseIds = getExamAssignedCourseIds(exam);
           if (assignedCourseIds.length > 0) {
@@ -1279,6 +1299,7 @@ async function getStudentResults(req, res) {
     const examsForBatch = validResults.map(r => r.examId).filter(Boolean);
     const courseMap = await batchResolveCourseNames(examsForBatch);
 
+    const viewer = req.user || { role: 'student' };
     const formattedResults = await Promise.all(validResults.map(async (result) => {
       const exam = result.examId;
       const questionMap = new Map();
@@ -1293,14 +1314,34 @@ async function getStudentResults(req, res) {
       }
 
       const storedAnswers = result.answers || [];
-      const formattedAnswers = exam && Array.isArray(exam.questions)
-        ? exam.questions.map((question, index) => {
-          const ans = storedAnswers.find((item) => item.questionId && question._id && item.questionId.toString() === question._id.toString()) || storedAnswers[index] || {};
+      const formattedAnswers = await Promise.all(exam && Array.isArray(exam.questions)
+        ? exam.questions.map(async (question, index) => {
+          const qIdStr = question._id ? question._id.toString() : '';
+          const matchedById = qIdStr
+            ? storedAnswers.find((item) => item.questionId && item.questionId.toString() === qIdStr)
+            : null;
+          const idxCandidate = storedAnswers[index];
+          const matchedByIdx = (!matchedById && idxCandidate && (!qIdStr || !idxCandidate.questionId))
+            ? idxCandidate
+            : null;
+          const ans = matchedById || matchedByIdx || {};
           const correctOpt = ans.correctOption || ans.correctAnswer || getQuestionCorrectOption(question);
           const selectedOption = ans.selectedOption !== undefined ? ans.selectedOption : null;
-          return {
+          const questionNumber = resolveQuestionNumber(
+            question.questionNumber !== undefined && question.questionNumber !== null ? question : ans,
+            index
+          );
+          const baseEntry = {
             questionId: question._id || ans.questionId || null,
+            questionNumber,
+            questionType: ans.questionType || question.questionType || 'standard_mcq',
             questionText: ans.questionText || question.questionText || '',
+            questionData: ans.questionData || question.questionData || null,
+            passage: ans.passage !== undefined ? ans.passage : (question.passage || null),
+            imageUrl: ans.imageUrl || question.imageUrl || null,
+            imageCaption: ans.imageCaption || question.imageCaption || null,
+            optionImages: ans.optionImages || question.optionImages || null,
+            tableData: ans.tableData !== undefined ? ans.tableData : (question.tableData || null),
             options: ans.options || question.options || {},
             selectedOption,
             selectedAnswer: ans.selectedAnswer !== undefined ? ans.selectedAnswer : selectedOption,
@@ -1311,30 +1352,44 @@ async function getStudentResults(req, res) {
             isCorrect: ans.isCorrect ?? (selectedOption !== null && selectedOption === correctOpt),
             status: ans.status || (selectedOption == null ? 'unanswered' : (selectedOption === correctOpt ? 'correct' : 'wrong'))
           };
+          return signQuestionMediaLinks(baseEntry, (url) => signImageForViewer(url, viewer));
         })
-        : storedAnswers.map((ans) => {
-        let correctOpt = ans.correctOption || ans.correctAnswer || null;
-        let targetQ = null;
-        if (ans.questionId) {
-          targetQ = questionMap.get(ans.questionId.toString());
-          if (!correctOpt && targetQ) {
-            correctOpt = getQuestionCorrectOption(targetQ);
+        : storedAnswers.map(async (ans, index) => {
+          let correctOpt = ans.correctOption || ans.correctAnswer || null;
+          let targetQ = null;
+          if (ans.questionId) {
+            targetQ = questionMap.get(ans.questionId.toString());
+            if (!correctOpt && targetQ) {
+              correctOpt = getQuestionCorrectOption(targetQ);
+            }
           }
-        }
-        return {
-          questionId: ans.questionId,
-          questionText: ans.questionText || targetQ?.questionText || '',
-          options: ans.options || targetQ?.options || {},
-          selectedOption: ans.selectedOption !== undefined ? ans.selectedOption : null,
-          selectedAnswer: ans.selectedAnswer !== undefined ? ans.selectedAnswer : (ans.selectedOption !== undefined ? ans.selectedOption : null),
-          selectedOptionText: ans.selectedOptionText || (ans.options && ans.selectedOption ? ans.options[ans.selectedOption] : null) || (targetQ && targetQ.options && ans.selectedOption ? targetQ.options[ans.selectedOption] : null),
-          correctOption: correctOpt || null,
-          correctAnswer: ans.correctAnswer || correctOpt || null,
-          correctOptionText: ans.correctOptionText || (ans.options && correctOpt ? ans.options[correctOpt] : null) || (targetQ && targetQ.options && correctOpt ? (targetQ.options[correctOpt] || null) : null),
-          isCorrect: ans.isCorrect,
-          status: ans.status || (ans.selectedOption == null ? 'unanswered' : (ans.isCorrect ? 'correct' : 'wrong'))
-        };
-      });
+          const questionNumber = resolveQuestionNumber(
+            targetQ && targetQ.questionNumber !== undefined && targetQ.questionNumber !== null ? targetQ : ans,
+            index
+          );
+          const baseEntry = {
+            questionId: ans.questionId,
+            questionNumber,
+            questionType: ans.questionType || targetQ?.questionType || 'standard_mcq',
+            questionText: ans.questionText || targetQ?.questionText || '',
+            questionData: ans.questionData || targetQ?.questionData || null,
+            passage: ans.passage !== undefined ? ans.passage : (targetQ?.passage || null),
+            imageUrl: ans.imageUrl || targetQ?.imageUrl || null,
+            imageCaption: ans.imageCaption || targetQ?.imageCaption || null,
+            optionImages: ans.optionImages || targetQ?.optionImages || null,
+            tableData: ans.tableData !== undefined ? ans.tableData : (targetQ?.tableData || null),
+            options: ans.options || targetQ?.options || {},
+            selectedOption: ans.selectedOption !== undefined ? ans.selectedOption : null,
+            selectedAnswer: ans.selectedAnswer !== undefined ? ans.selectedAnswer : (ans.selectedOption !== undefined ? ans.selectedOption : null),
+            selectedOptionText: ans.selectedOptionText || (ans.options && ans.selectedOption ? ans.options[ans.selectedOption] : null) || (targetQ && targetQ.options && ans.selectedOption ? targetQ.options[ans.selectedOption] : null),
+            correctOption: correctOpt || null,
+            correctAnswer: ans.correctAnswer || correctOpt || null,
+            correctOptionText: ans.correctOptionText || (ans.options && correctOpt ? ans.options[correctOpt] : null) || (targetQ && targetQ.options && correctOpt ? (targetQ.options[correctOpt] || null) : null),
+            isCorrect: ans.isCorrect,
+            status: ans.status || (ans.selectedOption == null ? 'unanswered' : (ans.isCorrect ? 'correct' : 'wrong'))
+          };
+          return signQuestionMediaLinks(baseEntry, (url) => signImageForViewer(url, viewer));
+        }));
 
       let examMetadata = exam;
       if (exam) {
@@ -1367,7 +1422,7 @@ async function getStudentResults(req, res) {
             moduleName: resolvedModuleName
           };
         }
-        const formattedQuestions = await Promise.all((exam.questions || []).map(formatQuestionWithAnswerKey));
+        const formattedQuestions = await Promise.all((exam.questions || []).map((q) => formatQuestionWithAnswerKey(q, viewer)));
 
         examMetadata = {
           ...exam,

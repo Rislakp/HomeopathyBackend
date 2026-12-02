@@ -11,6 +11,7 @@ const {
   deleteExam,
   addQuestionToExam,
   updateQuestionInExam,
+  reviewExamQuestion,
   deleteQuestionFromExam,
   getAdminExamResults,
 } = require('./admin.controller');
@@ -21,8 +22,8 @@ const storage = multer.memoryStorage();
 const upload = multer({
   storage: storage,
   fileFilter: (req, file, cb) => {
-    // Accept PDF, Images, CSV, XLSX, XLS
-    if (file.originalname.match(/\.(pdf|png|jpg|jpeg|webp|csv|xlsx|xls)$/i)) {
+    const name = file.originalname || '';
+    if (/\.(pdf|png|jpg|jpeg|webp|csv|xlsx|xls)$/i.test(name) || /\.(docx|txt)$/i.test(name)) {
       cb(null, true);
     } else {
       cb(new Error('Invalid file type.'), false);
@@ -52,14 +53,14 @@ router.post('/api/exams/grand-mock', requireAdmin, createGrandMockExam);
 router.post('/api/exams', requireAdmin, createGrandMockExam);
 
 // Admin Route: Get Summary List of Grand Mock Exams
-router.get('/api/exams/grand-mock', getAllGrandMocks);
-router.get('/api/exams', getAllGrandMocks);
-router.get('/api/admin/exams', getAllGrandMocks);
-router.get('/api/v1/admin/exams', getAllGrandMocks);
+router.get('/api/exams/grand-mock', requireAdmin, getAllGrandMocks);
+router.get('/api/exams', requireAdmin, getAllGrandMocks);
+router.get('/api/admin/exams', requireAdmin, getAllGrandMocks);
+router.get('/api/v1/admin/exams', requireAdmin, getAllGrandMocks);
 
 // Admin Route: Get Single Grand Mock Exam with Questions
-router.get('/api/exams/grand-mock/:id', getGrandMockById);
-router.get('/api/exams/:id', getGrandMockById);
+router.get('/api/exams/grand-mock/:id', requireAdmin, getGrandMockById);
+router.get('/api/exams/:id', requireAdmin, getGrandMockById);
 
 // Admin Route: Get exam student results
 router.get('/api/v1/admin/exams/:examId/results', requireAdmin, getAdminExamResults);
@@ -79,6 +80,11 @@ router.post('/api/exams/grand-mock/:id/questions', requireAdmin, addQuestionToEx
 
 router.put('/api/exams/:id/questions/:questionId', requireAdmin, updateQuestionInExam);
 router.put('/api/exams/grand-mock/:id/questions/:questionId', requireAdmin, updateQuestionInExam);
+
+router.post('/api/exams/:id/questions/:questionId/review', requireAdmin, reviewExamQuestion);
+router.patch('/api/exams/:id/questions/:questionId/review', requireAdmin, reviewExamQuestion);
+router.post('/api/exams/grand-mock/:id/questions/:questionId/review', requireAdmin, reviewExamQuestion);
+router.patch('/api/exams/grand-mock/:id/questions/:questionId/review', requireAdmin, reviewExamQuestion);
 
 router.delete('/api/exams/:id/questions/:questionId', requireAdmin, deleteQuestionFromExam);
 router.delete('/api/exams/grand-mock/:id/questions/:questionId', requireAdmin, deleteQuestionFromExam);

@@ -48,6 +48,44 @@ test('student question serialization removes answer material recursively', () =>
   });
 });
 
+test('student question serialization removes provenance fields recursively and preserves content', () => {
+  const provenanceFields = {
+    extractionSessionId: 'session-secret',
+    extractedQuestionId: 'extracted-secret',
+    reviewedBy: 'admin-secret',
+    reviewedAt: '2026-11-30T12:00:00.000Z',
+  };
+  const safe = sanitizeQuestionForStudent({
+    questionType: 'clinical_case',
+    questionText: 'Keep the clinical question',
+    options: { A: 'First option', B: 'Second option' },
+    imageUrl: 'https://example.invalid/question.png',
+    imageCaption: 'Retain image caption',
+    passage: 'Retain passage',
+    questionData: {
+      caseDescription: 'Retain case detail',
+      ...provenanceFields,
+      attachments: [{ url: 'https://example.invalid/case.png', caption: 'Retain attachment', ...provenanceFields }],
+    },
+    tableData: [{ heading: 'Retain table', cells: [{ text: 'Retain cell', ...provenanceFields }], ...provenanceFields }],
+    otherNested: [{ metadata: { retained: true, ...provenanceFields } }],
+    ...provenanceFields,
+  });
+
+  const serialized = JSON.stringify(safe).toLowerCase();
+  for (const field of Object.keys(provenanceFields)) assert.equal(serialized.includes(field.toLowerCase()), false);
+  assert.equal(safe.questionType, 'clinical_case');
+  assert.equal(safe.questionText, 'Keep the clinical question');
+  assert.deepEqual(safe.options, { A: 'First option', B: 'Second option' });
+  assert.equal(safe.imageUrl, 'https://example.invalid/question.png');
+  assert.equal(safe.imageCaption, 'Retain image caption');
+  assert.equal(safe.passage, 'Retain passage');
+  assert.equal(safe.questionData.caseDescription, 'Retain case detail');
+  assert.deepEqual(safe.questionData.attachments, [{ url: 'https://example.invalid/case.png', caption: 'Retain attachment' }]);
+  assert.deepEqual(safe.tableData[0], { heading: 'Retain table', cells: [{ text: 'Retain cell' }] });
+  assert.deepEqual(safe.otherNested, [{ metadata: { retained: true } }]);
+});
+
 test('negative mark supports current and legacy fields without overriding explicit zero', () => {
   assert.equal(resolveNegativeMark({ negativeMark: 0.25 }), 0.25);
   assert.equal(resolveNegativeMark({ negativeMark: 0 }), 0);

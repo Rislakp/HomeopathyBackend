@@ -11,17 +11,19 @@ const { verifyStudentCourseAccessAny } = require('../../utils/courseAccessHelper
 const { getExamAssignedCourseIds } = require('../../utils/examCourseAssignment');
 const { signImageForViewer } = require('../../utils/mediaImageProxy');
 const { loadPdfImages, drawPdfImage } = require('../../utils/pdfImages');
+const {
+  getQuestionImageUrls,
+  signQuestionMediaLinks,
+  formatStructuredPromptLines,
+  resolveQuestionNumber,
+} = require('../../utils/examQuestionFormats');
 
 // Stored question images are S3 keys/links; the browser needs a signed link.
 async function signQuestionImages(formattedData, viewer) {
   const questions = formattedData && Array.isArray(formattedData.questions) ? formattedData.questions : [];
-  await Promise.all(questions.map(async (q) => {
-    if (typeof q.imageUrl === 'string' && q.imageUrl.trim()) {
-      try {
-        q.imageUrl = await signImageForViewer(q.imageUrl.trim(), viewer);
-      } catch (_) { /* keep the stored value */ }
-    }
-  }));
+  formattedData.questions = await Promise.all(
+    questions.map((q) => signQuestionMediaLinks(q, (url) => signImageForViewer(url, viewer)))
+  );
   return formattedData;
 }
 
@@ -129,7 +131,10 @@ function formatNormalAnswerKey(exam, result = null) {
 
   const mappedQuestions = questions.map((q, index) => {
     const qIdStr = q._id ? q._id.toString() : '';
-    const studentAns = (qIdStr ? studentAnswersMap.get(qIdStr) : null) || studentAnswersMap.get(`idx_${index}`) || null;
+    const idxAns = studentAnswersMap.get(`idx_${index}`);
+    const studentAns = (qIdStr ? studentAnswersMap.get(qIdStr) : null)
+      || (idxAns && (!qIdStr || !idxAns.questionId) ? idxAns : null)
+      || null;
 
     const correctKey = (q.correctOption || q.answer || '').toString().trim().toUpperCase();
     const options = q.options || {};
@@ -172,13 +177,25 @@ function formatNormalAnswerKey(exam, result = null) {
       }
     }
 
+    const originalQuestionNumber = resolveQuestionNumber(
+      q.questionNumber !== undefined && q.questionNumber !== null ? q : studentAns,
+      index
+    );
+
     return {
       questionId: q._id || null,
-      questionNumber: index + 1,
+      questionNumber: originalQuestionNumber,
+      questionType: q.questionType || 'standard_mcq',
       questionText: q.questionText || '',
+      questionData: q.questionData || null,
       passage: q.passage || null,
       imageUrl: q.imageUrl || null,
+      imageCaption: q.imageCaption || null,
+      optionImages: q.optionImages || null,
       tableData: q.tableData || null,
+      subject: q.subject || null,
+      chapter: q.chapter || null,
+      topic: q.topic || null,
       options: options,
       correctOption: correctKey,
       correctAnswer: correctKey,
@@ -234,7 +251,11 @@ function formatNormalAnswerKey(exam, result = null) {
  */
 async function generateWatermarkedAnswerKeyPDF(exam, user = {}, result = null) {
   // Question images are read from S3 first so they can be drawn into the PDF.
-  const images = await loadPdfImages((exam?.questions || []).map((q) => q && q.imageUrl));
+  const allUrls = [];
+  for (const q of (exam?.questions || [])) {
+    allUrls.push(...getQuestionImageUrls(q));
+  }
+  const images = await loadPdfImages(allUrls);
   return renderGenerateWatermarkedAnswerKeyPDF(exam, user, result, images);
 }
 
@@ -361,7 +382,10 @@ function renderGenerateWatermarkedAnswerKeyPDF(exam, user = {}, result = null, i
           const explanation = (q.explanation || q.explanationText || '').trim();
 
           const qIdStr = q._id ? q._id.toString() : '';
-          const studentAns = (qIdStr ? studentAnswersMap.get(qIdStr) : null) || studentAnswersMap.get(`idx_${index}`) || null;
+          const idxAns = studentAnswersMap.get(`idx_${index}`);
+          const studentAns = (qIdStr ? studentAnswersMap.get(qIdStr) : null)
+            || (idxAns && (!qIdStr || !idxAns.questionId) ? idxAns : null)
+            || null;
           let studentOption = studentAns && (studentAns.selectedOption || studentAns.selectedAnswer) ? String(studentAns.selectedOption || studentAns.selectedAnswer).trim().toUpperCase() : null;
           if (studentOption && !['A', 'B', 'C', 'D'].includes(studentOption)) {
             studentOption = null;
@@ -376,10 +400,14 @@ function renderGenerateWatermarkedAnswerKeyPDF(exam, user = {}, result = null, i
           }
 
           // 1. Question Number & Text
+          const displayNum = resolveQuestionNumber(
+            q.questionNumber !== undefined && q.questionNumber !== null ? q : studentAns,
+            index
+          );
           doc.fillColor('#1A202C')
              .fontSize(10)
              .font('Helvetica-Bold')
-             .text(`Q${index + 1}. ${q.questionText || ''}`, MARGIN, doc.y, { width: CONTENT_WIDTH });
+             .text(`Q${displayNum}. ${q.questionText || ''}`, MARGIN, doc.y, { width: CONTENT_WIDTH });
 
           doc.moveDown(0.25);
 
@@ -392,7 +420,20 @@ function renderGenerateWatermarkedAnswerKeyPDF(exam, user = {}, result = null, i
             doc.moveDown(0.25);
           }
 
-          // Optional Image URL
+          // Structured prompt lines (clinical case, assertion/reason, statements, assumptions/conclusions/arguments)
+          const structuredLines = formatStructuredPromptLines(q);
+          for (const line of structuredLines) {
+            doc.fillColor('#2D3748')
+               .fontSize(9.5)
+               .font('Helvetica')
+               .text(line, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+            doc.moveDown(0.15);
+          }
+          if (structuredLines.length > 0) {
+            doc.moveDown(0.15);
+          }
+
+          // Optional Image URL & caption
           if (q.imageUrl) {
             drawPdfImage(doc, images, q.imageUrl, {
               x: MARGIN + 10,
@@ -400,6 +441,36 @@ function renderGenerateWatermarkedAnswerKeyPDF(exam, user = {}, result = null, i
               bottom: PAGE_HEIGHT - 60,
               topOfPage: MARGIN + 25,
             });
+            const qCaption = q.imageCaption || q.questionData?.imageCaption;
+            if (qCaption) {
+              doc.fillColor('#4A5568')
+                 .fontSize(8.5)
+                 .font('Helvetica-Oblique')
+                 .text(`Caption: ${qCaption}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+              doc.moveDown(0.2);
+            }
+          }
+
+          // Clinical / question attachments
+          if (Array.isArray(q.questionData?.attachments)) {
+            for (const att of q.questionData.attachments) {
+              const attUrl = typeof att === 'string' ? att : att?.url;
+              if (attUrl) {
+                drawPdfImage(doc, images, attUrl, {
+                  x: MARGIN + 10,
+                  maxWidth: CONTENT_WIDTH - 10,
+                  bottom: PAGE_HEIGHT - 60,
+                  topOfPage: MARGIN + 25,
+                });
+                if (att && typeof att === 'object' && att.caption) {
+                  doc.fillColor('#4A5568')
+                     .fontSize(8.5)
+                     .font('Helvetica-Oblique')
+                     .text(`Attachment: ${att.caption}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+                  doc.moveDown(0.2);
+                }
+              }
+            }
           }
 
           // Optional Table Data
@@ -415,7 +486,9 @@ function renderGenerateWatermarkedAnswerKeyPDF(exam, user = {}, result = null, i
           // 2. Loop through and display all available options (A, B, C, D)
           ['A', 'B', 'C', 'D'].forEach((key) => {
             const optionText = options[key];
-            if (optionText !== undefined && optionText !== null && String(optionText).trim() !== '') {
+            const optImg = q.optionImages?.[key];
+            const optImgUrl = typeof optImg === 'string' ? optImg : optImg?.url;
+            if ((optionText !== undefined && optionText !== null && String(optionText).trim() !== '') || optImgUrl) {
               const isCorrectOption = (key === correctKey);
               const isSelectedOption = (studentOption === key);
 
@@ -424,35 +497,43 @@ function renderGenerateWatermarkedAnswerKeyPDF(exam, user = {}, result = null, i
                   doc.fillColor('#22543D')
                      .fontSize(9.5)
                      .font('Helvetica-Bold')
-                     .text(`   [✓] Option ${key}: ${optionText}   (CORRECT - YOUR ANSWER)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+                     .text(`   [✓] Option ${key}: ${optionText || ''}   (CORRECT - YOUR ANSWER)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
                 } else if (isCorrectOption) {
                   doc.fillColor('#22543D')
                      .fontSize(9.5)
                      .font('Helvetica-Bold')
-                     .text(`   [✓] Option ${key}: ${optionText}   (CORRECT ANSWER)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+                     .text(`   [✓] Option ${key}: ${optionText || ''}   (CORRECT ANSWER)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
                 } else if (isSelectedOption) {
                   doc.fillColor('#C53030')
                      .fontSize(9.5)
                      .font('Helvetica-Bold')
-                     .text(`   [✗] Option ${key}: ${optionText}   (YOUR ANSWER - INCORRECT)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+                     .text(`   [✗] Option ${key}: ${optionText || ''}   (YOUR ANSWER - INCORRECT)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
                 } else {
                   doc.fillColor('#4A5568')
                      .fontSize(9.5)
                      .font('Helvetica')
-                     .text(`   [  ] Option ${key}: ${optionText}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+                     .text(`   [  ] Option ${key}: ${optionText || ''}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
                 }
               } else {
                 if (isCorrectOption) {
                   doc.fillColor('#22543D')
                      .fontSize(9.5)
                      .font('Helvetica-Bold')
-                     .text(`   [✓] Option ${key}: ${optionText}   (CORRECT ANSWER)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+                     .text(`   [✓] Option ${key}: ${optionText || ''}   (CORRECT ANSWER)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
                 } else {
                   doc.fillColor('#4A5568')
                      .fontSize(9.5)
                      .font('Helvetica')
-                     .text(`   [  ] Option ${key}: ${optionText}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+                     .text(`   [  ] Option ${key}: ${optionText || ''}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
                 }
+              }
+              if (optImgUrl) {
+                drawPdfImage(doc, images, optImgUrl, {
+                  x: MARGIN + 22,
+                  maxWidth: CONTENT_WIDTH - 30,
+                  bottom: PAGE_HEIGHT - 60,
+                  topOfPage: MARGIN + 25,
+                });
               }
               doc.moveDown(0.2);
             }

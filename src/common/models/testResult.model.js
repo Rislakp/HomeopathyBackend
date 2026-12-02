@@ -5,6 +5,18 @@ const answerSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     required: false
   },
+  questionNumber: {
+    type: Number,
+    required: false,
+    default: null
+  },
+  questionType: { type: String, default: 'standard_mcq' },
+  questionData: { type: mongoose.Schema.Types.Mixed, default: null },
+  passage: { type: String, default: null },
+  imageUrl: { type: String, default: null },
+  imageCaption: { type: String, default: null },
+  optionImages: { type: mongoose.Schema.Types.Mixed, default: null },
+  tableData: { type: mongoose.Schema.Types.Mixed, default: null },
   selectedOption: {
     type: String,
     enum: ['A', 'B', 'C', 'D', null, ''],

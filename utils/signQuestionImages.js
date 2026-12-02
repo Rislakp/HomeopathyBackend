@@ -4,6 +4,7 @@
  * signed link, the same way exam start and exam detail already do.
  */
 const { signImageForViewer } = require('./mediaImageProxy');
+const { signQuestionMediaLinks } = require('./examQuestionFormats');
 
 // Same shape the response would have had (mongoose documents -> plain JSON).
 const toPlain = (value) => (value && typeof value.toJSON === 'function' ? value.toJSON() : value);
@@ -12,17 +13,7 @@ const toPlain = (value) => (value && typeof value.toJSON === 'function' ? value.
 async function signQuestion(question, viewer) {
   const plain = toPlain(question);
   if (!plain || typeof plain !== 'object') return plain;
-  const out = { ...plain };
-  const raw = out.imageUrl || out.image || out.questionImage || out.imgUrl;
-  if (typeof raw === 'string' && raw.trim()) {
-    try {
-      const signed = await signImageForViewer(raw.trim(), viewer);
-      out.imageUrl = signed;
-      out.image = signed;
-      out.questionImage = signed;
-    } catch (_) { /* keep the stored value */ }
-  }
-  return out;
+  return signQuestionMediaLinks(plain, (url) => signImageForViewer(url, viewer));
 }
 
 async function signExamQuestions(exam, viewer) {

@@ -1,6 +1,13 @@
 const mongoose = require('mongoose');
+const { QUESTION_TYPES } = require('../utils/examQuestionFormats');
 
 const questionSchema = new mongoose.Schema({
+  questionType: {
+    type: String,
+    enum: QUESTION_TYPES,
+    default: 'standard_mcq',
+    required: false
+  },
   questionText: {
     type: String,
     required: true,
@@ -15,6 +22,22 @@ const questionSchema = new mongoose.Schema({
   imageUrl: {
     type: String,
     trim: true,
+    required: false,
+    default: null
+  },
+  imageCaption: {
+    type: String,
+    trim: true,
+    required: false,
+    default: null
+  },
+  optionImages: {
+    type: mongoose.Schema.Types.Mixed,
+    required: false,
+    default: null
+  },
+  questionData: {
+    type: mongoose.Schema.Types.Mixed,
     required: false,
     default: null
   },
@@ -55,6 +78,88 @@ const questionSchema = new mongoose.Schema({
     trim: true,
     required: false,
     default: ''
+  },
+  subject: {
+    type: String,
+    trim: true,
+    required: false,
+    default: null
+  },
+  chapter: {
+    type: String,
+    trim: true,
+    required: false,
+    default: null
+  },
+  topic: {
+    type: String,
+    trim: true,
+    required: false,
+    default: null
+  },
+  questionNumber: {
+    type: Number,
+    required: false,
+    default: null
+  },
+  sourceQuestionId: {
+    type: String,
+    trim: true,
+    required: false,
+    default: null
+  },
+  approved: {
+    type: Boolean,
+    required: false,
+    default: undefined
+  },
+  needsReview: {
+    type: Boolean,
+    required: false,
+    default: undefined
+  },
+  reviewReasons: {
+    type: [String],
+    required: false,
+    default: undefined
+  },
+  uncertainFields: {
+    type: [String],
+    required: false,
+    default: undefined
+  },
+  extractionConfidence: {
+    type: Number,
+    required: false,
+    default: undefined
+  },
+  isExtracted: {
+    type: Boolean,
+    required: false,
+    default: undefined
+  },
+  extractionSessionId: {
+    type: String,
+    trim: true,
+    required: false,
+    default: undefined
+  },
+  extractedQuestionId: {
+    type: String,
+    trim: true,
+    required: false,
+    default: undefined
+  },
+  reviewedBy: {
+    type: String,
+    trim: true,
+    required: false,
+    default: undefined
+  },
+  reviewedAt: {
+    type: Date,
+    required: false,
+    default: undefined
   }
 }, { _id: true });
 
