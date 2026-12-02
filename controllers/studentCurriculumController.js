@@ -10,6 +10,7 @@ const { verifyStudentCourseAccess } = require('../utils/courseAccessHelper');
 const { logActivity } = require('../utils/activityLogger');
 const { signS3Reference, normalizeS3Reference, resolveMediaRecord } = require('../utils/s3MediaSigner');
 const { calculateCourseTotalDurationMinutes } = require('../utils/courseDurationHelper');
+const { hasStoredFile, dropUnstoredLessonFiles, FILE_LISTS } = require('../utils/storedFile');
 const {
   attachVerifiedHlsStream: attachVerifiedHlsMetadata,
   attachCurriculumHlsCookies,
@@ -220,6 +221,7 @@ const addSignedS3MediaUrls = async (course) => {
   }
   for (const moduleItem of course.modules || []) {
     for (const lesson of moduleItem.lessons || []) {
+      dropUnstoredLessonFiles(lesson);
       for (const [field, type] of [['videoParts', undefined], ['pdfNotes', 'application/pdf'], ['assignments', undefined], ['attachments', undefined]]) {
         if (Array.isArray(lesson[field])) {
           lesson[field] = await Promise.all(lesson[field].map(async (resource) => {
@@ -450,7 +452,11 @@ function getCurriculumItems(course) {
       const lessonId = lesson._id ? lesson._id.toString() : String(lesson.id || '');
       let hasSubResources = false;
       for (const arrayKey of RESOURCE_ARRAYS) {
-        const resources = lesson[arrayKey];
+        const rawResources = lesson[arrayKey];
+        // Files that were never stored are not shown, so they are not counted either.
+        const resources = Array.isArray(rawResources) && FILE_LISTS.includes(arrayKey)
+          ? rawResources.filter(hasStoredFile)
+          : rawResources;
         if (!Array.isArray(resources) || resources.length === 0) continue;
         hasSubResources = true;
         resources.forEach((resource, idx) => {
@@ -668,6 +674,7 @@ function formatCourseForStudent(courseDoc) {
             }
           }
 
+          dropUnstoredLessonFiles(les);
           ['videoParts', 'pdfNotes', 'assignments', 'attachments'].forEach((resKey) => {
             if (Array.isArray(les[resKey])) {
               les[resKey] = les[resKey].map((resItem) => {
