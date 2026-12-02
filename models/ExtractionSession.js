@@ -21,6 +21,7 @@ const extractionSessionSchema = new mongoose.Schema({
   },
   createdBy: { type: String, required: true },
   fileName: { type: String, default: '' },
+  boundExamId: { type: String, default: null, index: true },
   items: { type: [extractedItemSchema], default: [] },
   expiresAt: {
     type: Date,

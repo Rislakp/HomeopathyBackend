@@ -15,6 +15,7 @@ const {
   enforceCreateExtractionApproval,
   createExtractionProvenanceSession,
   verifyAndBindExtractionProvenance,
+  bindExtractionSessionsToExam,
 } = require('../utils/examQuestionFormats');
 const ExtractionSession = require('../models/ExtractionSession');
 const pdfParse = require('pdf-parse');
@@ -336,16 +337,38 @@ async function extractMCQs(req, res) {
   try {
     const { extractQuestionsFromPaper } = require('../utils/questionPaperExtractor');
     const fileName = (file.originalname || '').toLowerCase();
-    if (!fileName.match(/\.(pdf|docx|png|jpg|jpeg|webp|csv|xlsx|xls|txt)$/i)) {
+    const mime = (file.mimetype || '').toLowerCase().split(';')[0].trim();
+    const isPlainTextMime = mime === 'text/plain';
+    if (!fileName.match(/\.(pdf|docx|png|jpg|jpeg|webp|csv|xlsx|xls|txt)$/i) && !isPlainTextMime) {
       return res.status(400).json({ success: false, message: "Unsupported file extension." });
     }
 
+    const effectiveFile = (!fileName.match(/\.[a-z0-9]+$/i) && isPlainTextMime)
+      ? { ...file, originalname: `${file.originalname || 'upload'}.txt` }
+      : file;
+
     const useAi = req.body?.useAi !== 'false' && req.query?.useAi !== 'false';
-    const result = await extractQuestionsFromPaper(file, { useAi });
+    const result = await extractQuestionsFromPaper(effectiveFile, { useAi });
+    const validExtracted = (result.questions || []).filter((q) => {
+      const text = (q?.questionText || '').trim();
+      const opts = q?.options && typeof q.options === 'object' ? Object.values(q.options) : [];
+      const nonEmptyOpts = opts.filter((v) => typeof v === 'string' && v.trim().length > 0);
+      return text.length > 0 && nonEmptyOpts.length >= 2;
+    });
+
+    if (validExtracted.length === 0) {
+      return res.status(422).json({
+        success: false,
+        message: 'No valid MCQs could be extracted from the uploaded file. Please ensure the file contains readable questions and options.',
+        extractionSummary: result.extractionSummary,
+        warnings: result.warnings,
+      });
+    }
+
     const provenance = await createExtractionProvenanceSession({
-      questions: result.questions,
+      questions: validExtracted,
       user: req.user,
-      fileName: file.originalname,
+      fileName: effectiveFile.originalname,
       ExtractionSession,
     });
 
@@ -691,6 +714,18 @@ async function createGrandMockExam(req, res) {
       totalQuestions: parsedTotalQuestions,
       questions: sanitizedQuestions
     });
+
+    const bindRes = await bindExtractionSessionsToExam(sanitizedQuestions, {
+      ExtractionSession,
+      examId: newExam._id,
+    });
+    if (!bindRes.valid) {
+      await Exam.deleteOne({ _id: newExam._id }).catch(() => {});
+      return res.status(409).json({
+        success: false,
+        message: bindRes.error,
+      });
+    }
 
     const isPublishedExam = String(finalStatus).toLowerCase() === 'published';
     void logAdminEvent(req, {

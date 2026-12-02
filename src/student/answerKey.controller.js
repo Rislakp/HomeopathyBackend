@@ -197,6 +197,8 @@ function formatNormalAnswerKey(exam, result = null) {
       chapter: q.chapter || null,
       topic: q.topic || null,
       options: options,
+      optionLabels: q.optionLabels || null,
+      optionLabelStyle: q.optionLabelStyle || null,
       correctOption: correctKey,
       correctAnswer: correctKey,
       correctOptionText: options[correctKey] || null,

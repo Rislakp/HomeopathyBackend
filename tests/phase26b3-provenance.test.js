@@ -250,3 +250,39 @@ test('Phase 2.6B.3: Trusted extraction provenance, anti-stripping, server-side r
   }, manualRes);
   assert.equal(manualRes.statusCode, 201);
 });
+
+test('Phase D: extractMCQs accepts text/plain MIME and rejects title-only / zero-valid-question payloads with 422', async () => {
+  const txtRes = makeRes();
+  await examController.extractMCQs({
+    user: { id: 'admin-1', role: 'admin' },
+    file: {
+      originalname: 'statement-upload-no-ext',
+      mimetype: 'text/plain; charset=utf-8',
+      size: 200,
+      buffer: Buffer.from(
+        '1. Which remedy is indicated?\nA. Sulphur\nB. Bryonia\nC. Pulsatilla\nD. Aconite\nAnswer: A\n',
+        'utf8'
+      ),
+    },
+    body: { useAi: 'false' },
+    query: {},
+  }, txtRes);
+  assert.equal(txtRes.statusCode, 200);
+  assert.equal(txtRes.body.success, true);
+  assert.equal(txtRes.body.questions.length, 1);
+
+  const emptyTitleRes = makeRes();
+  await examController.extractMCQs({
+    user: { id: 'admin-1', role: 'admin' },
+    file: {
+      originalname: 'title-only.txt',
+      mimetype: 'text/plain',
+      size: 64,
+      buffer: Buffer.from('NATIONAL TEACHERS ELIGIBILITY TEST\nRoll No: 12345\n', 'utf8'),
+    },
+    body: { useAi: 'false' },
+    query: {},
+  }, emptyTitleRes);
+  assert.equal(emptyTitleRes.statusCode, 422);
+  assert.equal(emptyTitleRes.body.success, false);
+});

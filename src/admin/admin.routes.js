@@ -23,7 +23,12 @@ const upload = multer({
   storage: storage,
   fileFilter: (req, file, cb) => {
     const name = file.originalname || '';
-    if (/\.(pdf|png|jpg|jpeg|webp|csv|xlsx|xls)$/i.test(name) || /\.(docx|txt)$/i.test(name)) {
+    const mime = (file.mimetype || '').toLowerCase().split(';')[0].trim();
+    if (
+      /\.(pdf|png|jpg|jpeg|webp|csv|xlsx|xls)$/i.test(name) ||
+      /\.(docx|txt)$/i.test(name) ||
+      mime === 'text/plain'
+    ) {
       cb(null, true);
     } else {
       cb(new Error('Invalid file type.'), false);

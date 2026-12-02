@@ -68,6 +68,22 @@ const questionSchema = new mongoose.Schema({
       trim: true
     }
   },
+  optionLabels: {
+    type: {
+      A: { type: String, trim: true },
+      B: { type: String, trim: true },
+      C: { type: String, trim: true },
+      D: { type: String, trim: true }
+    },
+    required: false,
+    default: null
+  },
+  optionLabelStyle: {
+    type: String,
+    enum: ['alpha', 'numeric', 'roman', null],
+    required: false,
+    default: null
+  },
   correctOption: {
     type: String,
     enum: ['A', 'B', 'C', 'D'],

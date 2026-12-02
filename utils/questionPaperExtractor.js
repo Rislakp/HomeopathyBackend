@@ -483,10 +483,10 @@ function buildUnifiedDocumentStream(pages) {
 function isQuestionStartMarker(line) {
   const t = String(line || '').trim();
   if (!t) return false;
+  const stripped = t.replace(/^#{1,6}\s*/, '').trim();
   if (/^#\s*\d+\b/.test(t)) return true;
-  if (/^(?:Q(?:uestion)?\.?\s*(?:No\.?\s*)?\d+\s*[\.\):\-])/i.test(t)) return true;
-  if (/^Q\s*\d+(?:\s+[A-Z]|\s*$)/.test(t)) return true;
-  if (/^\d{1,3}[\.\)]\s+\S/.test(t) && !/^\(\d\)/.test(t)) {
+  if (/^(?:Q(?:uestion)?\.?\s*(?:No\.?\s*)?\d+\b(?:\s*[\.\):\-]|\s*$|\s+[A-Za-z]))/i.test(stripped)) return true;
+  if (/^\d{1,3}[\.\)]\s+\S/.test(stripped) && !/^\(\d\)/.test(stripped)) {
     return true;
   }
   return false;
@@ -503,6 +503,12 @@ function extractInlineMetadata(text) {
     // Handle split-line "# 41 Question" + "ID:2041" where "Question" is only part of "Question ID"
     if (/^(?:Question|Q|ID)$/i.test(rem)) rem = '';
     meta.remainder = rem;
+  } else {
+    const qHeading = t.match(/^(?:#{1,6}\s*)?(?:Q(?:uestion)?\.?\s*(?:No\.?\s*)?)(\d+)\b\s*[\.\):\-]?\s*(.*)$/i);
+    if (qHeading) {
+      meta.questionNumber = Number(qHeading[1]);
+      meta.remainder = (qHeading[2] || '').trim();
+    }
   }
 
   const qidMatch = t.match(/(?:Question\s*)?ID\s*[:\-]\s*([A-Za-z0-9_\-]+)/i) ||
@@ -536,6 +542,12 @@ function parseExplicitCorrectAnswer(rawAns, optionStyle = 'alpha') {
     return { letter: null, ambiguous: true };
   }
 
+  const romanMap = { i: 'A', ii: 'B', iii: 'C', iv: 'D' };
+  const romanMatch = s.match(/^\(?(iv|iii|ii|i)\)?(?:[\.\)\s:]|$)/i);
+  if (romanMatch) {
+    return { letter: romanMap[romanMatch[1].toLowerCase()], ambiguous: false };
+  }
+
   const alphaMatch = s.match(/^\(?([A-D])\)?(?:[\.\)\s:]|$)/i);
   if (alphaMatch) return { letter: alphaMatch[1].toUpperCase(), ambiguous: false };
 
@@ -545,9 +557,14 @@ function parseExplicitCorrectAnswer(rawAns, optionStyle = 'alpha') {
     return { letter: map[numMatch[1]], ambiguous: false };
   }
 
-  const optionWord = s.match(/Option\s*[:\-]?\s*\(?([A-D1-4])\)?/i);
+  const optionWord = s.match(/Option\s*[:\-]?\s*\(?(iv|iii|ii|i|[A-D1-4])\)?/i);
   if (optionWord) {
-    const ch = optionWord[1].toUpperCase();
+    const rawTok = optionWord[1];
+    const lowerTok = rawTok.toLowerCase();
+    if (romanMap[lowerTok]) {
+      return { letter: romanMap[lowerTok], ambiguous: false };
+    }
+    const ch = rawTok.toUpperCase();
     const map = { '1': 'A', '2': 'B', '3': 'C', '4': 'D' };
     return { letter: map[ch] || ch, ambiguous: false };
   }
@@ -559,7 +576,8 @@ function isSearchOrPromoNoiseLine(line) {
   const t = String(line || '').trim();
   if (!t) return false;
   if (/^[•\-*]$/.test(t)) return true;
-  if (/^(?:For\s+more\s+practice|Tell\s+me\s+which|Show\s+all|Testbook|www\.\S+|Objective\s+Question\s+with\s+Answer\b|Multiple\s+Choice\s+Questions\s*:\s*Examples|#\s*Answer\s*\(Detailed\s+Solution|Here\s+are\s+(?:some\s+)?examples\s+of\b)/i.test(t)) {
+  if (/^https?:\/\/\S+$/i.test(t)) return true;
+  if (/^(?:For\s+more\s+practice|Tell\s+me\s+which|Show\s+all|Testbook|Byju'?s|Toppr|Vedantu|IndiaBIX|Sanfoundry|www\.\S+|Objective\s+Question\s+with\s+Answer\b|Multiple\s+Choice\s+Questions\s*:\s*Examples|#\s*Answer\s*\(Detailed\s+Solution|Here\s+are\s+(?:some\s+)?examples\s+of\b|(?:Choose|Select)\s+(?:a|the)\s+question\s+type\b)/i.test(t)) {
     return true;
   }
   if (/^(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\w*\s+\d{1,2},\s+\d{4}|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\w*\s+\d{4})\s+—/i.test(t)) {
@@ -589,13 +607,23 @@ function splitMultiQuestionsInText(text) {
   let sawAnswerInCurrent = false;
   let sawOptionsInCurrent = false;
 
-  const isBoundary = (line) => {
+  const isBoundary = (line, idx) => {
     const l = line.trim();
     if (!l) return false;
-    if (/^(?:Q(?:uestion)?\.?\s*(?:No\.?\s*)?\d+\s*[\.\):\-]|#\s*\d+\b)/i.test(l)) return true;
-    if (/^Q\s*\d+\s+[A-Z]/.test(l)) return true;
+    const stripped = l.replace(/^#{1,6}\s*/, '').trim();
+    if (/^#\s*\d+\b/.test(l)) return true;
+    if (/^(?:Q(?:uestion)?\.?\s*(?:No\.?\s*)?\d+\b(?:\s*[\.\):\-]|\s*$|\s+[A-Za-z]))/i.test(stripped)) return true;
     if (/^\d{1,3}\.\s+\S/.test(l)) {
       const prevChunk = current.join('\n');
+      const numVal = Number(l.match(/^(\d{1,3})\./)[1]);
+      // Do not split dotted numeric option 1. when followed by 2. inside the same question
+      if (numVal === 1 && !sawOptionsInCurrent && !sawAnswerInCurrent && current.length > 0 && /^\s*2\.\s+\S/.test(lines[idx + 1] || '')) {
+        return false;
+      }
+      // Do not split dotted numeric options 2., 3., 4. into separate questions mid-block
+      if (numVal >= 2 && numVal <= 4 && !sawAnswerInCurrent && current.length > 0 && !/\b(?:4|D)[\.\)]\s+\S/.test(prevChunk)) {
+        return false;
+      }
       if (current.length === 0 || sawOptionsInCurrent || sawAnswerInCurrent || /\(?[D4]\)?[\.\)]/.test(prevChunk)) {
         return true;
       }
@@ -620,15 +648,15 @@ function splitMultiQuestionsInText(text) {
     if (isSearchOrPromoNoiseLine(trimmed)) {
       continue;
     }
-    if (isBoundary(line) && current.some((x) => x.trim().length > 0)) {
+    if (isBoundary(line, i) && current.some((x) => x.trim().length > 0)) {
       blocks.push(current.join('\n').trim());
       current = [];
       sawAnswerInCurrent = false;
       sawOptionsInCurrent = false;
     }
     current.push(line);
-    if (/^(?:[•\-*]\s*)?\(?[A-Da-d1-4€¢@][\.\)]\s+\S/.test(trimmed)) sawOptionsInCurrent = true;
-    if (/^(?:Correct\s*(?:Answer|Option)|Answer\s*Key|Ans(?:wer)?|Key)\s*(?:[:=\-.]+(?:\s|$)|\s+[A-Da-d1-4]\b)/i.test(trimmed)) {
+    if (current.length > 1 && /^(?:[•\-*]\s*)?(?:\(?[A-Da-d1-4€¢@][\.\)]|\(?(?:iv|iii|ii|i)\)?[\.\)])\s+\S/.test(trimmed)) sawOptionsInCurrent = true;
+    if (/^(?:Correct\s*(?:Answer|Option)|Answer\s*Key|Ans(?:wer)?|Key)\s*(?:[:=\-.]+(?:\s|$)|\s+(?:iv|iii|ii|i|[A-Da-d1-4])\b)/i.test(trimmed)) {
       sawAnswerInCurrent = true;
     }
   }
@@ -819,7 +847,7 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
       continue;
     }
 
-    const ansLineMatch = line.match(/^(?:Correct\s*(?:Answer|Option)|Answer\s*Key|Ans(?:wer)?|Key)\s*(?:[:=\-.]\s*(.+)|\s+(\(?[A-Da-d1-4]\)?(?:\s|$).*))$/i);
+    const ansLineMatch = line.match(/^(?:Correct\s*(?:Answer|Option)|Answer\s*Key|Ans(?:wer)?|Key)\s*(?:[:=\-.]\s*(.+)|\s+(\(?(?:iv|iii|ii|i|[A-Da-d1-4])\)?(?:\s|$).*))$/i);
     if (ansLineMatch) {
       explicitAnswerText = (ansLineMatch[1] || ansLineMatch[2] || '').trim();
       const parenNote = explicitAnswerText.match(/^(?:\(?[A-D1-4]\)?[^()]*)\(([^)]{8,})\)\.?$/);
@@ -833,7 +861,7 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
     }
 
     if (bodyLines.length === 0) {
-      const qPrefix = line.match(/^(?:Q(?:uestion)?\.?\s*(?:No\.?\s*)?(\d+)\s*[\.\):\-]\s*|Q(\d+)\s+(?=[A-Z])|(\d{1,3})[\.\)]\s+)(.*)$/);
+      const qPrefix = line.match(/^(?:(?:#{1,6}\s*)?Q(?:uestion)?\.?\s*(?:No\.?\s*)?(\d+)\s*[\.\):\-]?\s*|Q(\d+)\s+(?=[A-Z])|(\d{1,3})[\.\)]\s+)(.*)$/i);
       if (qPrefix) {
         if (questionNumber === null) questionNumber = Number(qPrefix[1] || qPrefix[2] || qPrefix[3]);
         const rest = (qPrefix[4] || '').trim();
@@ -845,24 +873,32 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
     bodyLines.push(line);
   }
 
-  // Detect whether trailing numeric options (1)-(4) exist so preceding A..E statements aren't misread as options
-  const numOptRe = /^(?:[•\-*]\s*)?(?:\(([1-4])\)|([1-4])\))\s+(.+)$/;
-  const alphaOptRe = /^(?:[•\-*]\s*)?\(?([A-Da-d])[\.\)]\s*(.+)$/;
+  // Detect whether trailing numeric options (1)-(4) / 1.-4. or lowercase Roman (i)-(iv) exist
+  // so preceding A..E or I..IV statements aren't misread as options
+  const numOptRe = /^(?:[•\-*]\s*)?(?:\(([1-4])\)|([1-4])\s*[\.\)])\s+(.+)$/;
+  const romanOptRe = /^(?:[•\-*]\s*)?(?:\((iv|iii|ii|i)\)|(iv|iii|ii|i)\s*[\.\)])\s+(.+)$/;
+  const alphaOptRe = /^(?:[•\-*]\s*)?\(?([A-Da-d])\s*[\.\)]\s*(.+)$/;
   const numericOptIndices = [];
+  const romanOptIndices = [];
   for (let idx = 0; idx < bodyLines.length; idx++) {
     if (numOptRe.test(bodyLines[idx])) numericOptIndices.push(idx);
+    if (romanOptRe.test(bodyLines[idx])) romanOptIndices.push(idx);
   }
   const hasTrailingNumericOptions = numericOptIndices.length >= 2;
+  const hasTrailingRomanOptions = !hasTrailingNumericOptions && romanOptIndices.length >= 2 &&
+    !bodyLines.some((l) => alphaOptRe.test(l));
   const firstNumericOptIdx = hasTrailingNumericOptions ? numericOptIndices[0] : -1;
 
   const options = { A: '', B: '', C: '', D: '' };
   let optionStyle = 'alpha';
+  const optionLabels = {};
   const preOptionLines = [];
   let activeOptionKey = null;
   let inOptionsSection = false;
   const ocrRecoveredReasons = [];
   const ocrRecoveredFields = [];
   const numToAlpha = { '1': 'A', '2': 'B', '3': 'C', '4': 'D' };
+  const romanToAlpha = { i: 'A', ii: 'B', iii: 'C', iv: 'D' };
 
   for (let i = 0; i < bodyLines.length; i++) {
     const line = bodyLines[i];
@@ -890,10 +926,28 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
       const key = numToAlpha[numStr];
       if (inOptionsSection || numStr === '1' || options.A !== '' || hasTrailingNumericOptions) {
         optionStyle = 'numeric';
+        optionLabels[key] = numStr;
         activeOptionKey = key;
         options[key] = numMatch[3].trim();
         inOptionsSection = true;
         continue;
+      }
+    }
+
+    // Check lowercase Roman numeral options (i, ii, iii, iv) when trailing Roman options are detected
+    if (hasTrailingRomanOptions) {
+      const romanMatch = line.match(romanOptRe);
+      if (romanMatch) {
+        const romStr = (romanMatch[1] || romanMatch[2]).toLowerCase();
+        const key = romanToAlpha[romStr];
+        if (key && (inOptionsSection || romStr === 'i' || options.A !== '')) {
+          optionStyle = 'roman';
+          optionLabels[key] = romStr;
+          activeOptionKey = key;
+          options[key] = romanMatch[3].trim();
+          inOptionsSection = true;
+          continue;
+        }
       }
     }
 
@@ -904,9 +958,11 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
     }
 
     const alphaMatch = line.match(alphaOptRe);
-    if (alphaMatch && (inOptionsSection || alphaMatch[1].toUpperCase() === 'A' || options.A !== '')) {
-      const key = alphaMatch[1].toUpperCase();
+    if (alphaMatch && !/\|/.test(line) && (inOptionsSection || alphaMatch[1].toUpperCase() === 'A' || options.A !== '')) {
+      const rawAlpha = alphaMatch[1];
+      const key = rawAlpha.toUpperCase();
       optionStyle = 'alpha';
+      optionLabels[key] = rawAlpha;
       activeOptionKey = key;
       options[key] = alphaMatch[2].trim();
       inOptionsSection = true;
@@ -946,6 +1002,16 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
   }
 
   const parsedAns = parseExplicitCorrectAnswer(explicitAnswerText, optionStyle);
+  const extraReasons = [...(baseMeta.reviewReasons || []), ...ocrRecoveredReasons];
+  const extraUncertain = [...(baseMeta.uncertainFields || []), ...ocrRecoveredFields];
+  if (parsed.ambiguousStructure) {
+    if (!extraReasons.includes('ambiguous_question_structure')) {
+      extraReasons.push('ambiguous_question_structure');
+    }
+    if (!extraUncertain.includes('questionType')) {
+      extraUncertain.push('questionType');
+    }
+  }
   const { reviewReasons, uncertainFields } = evaluateExtractionQuality({
     stemLines: preOptionLines,
     questionText: parsed.questionText || stemText,
@@ -954,8 +1020,8 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
     confidence: baseMeta.confidence,
     isMatrixQuestion,
     parsedTable,
-    baseReviewReasons: [...(baseMeta.reviewReasons || []), ...ocrRecoveredReasons],
-    baseUncertainFields: [...(baseMeta.uncertainFields || []), ...ocrRecoveredFields],
+    baseReviewReasons: extraReasons,
+    baseUncertainFields: extraUncertain,
   });
 
   // Never silently collapse Match List / Matrix questions into clean standard_mcq when table OCR fails:
@@ -995,6 +1061,7 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
     imageCaption: baseMeta.imageCaption || null,
     optionImages: null,
     options,
+    ...(Object.keys(optionLabels).length > 0 ? { optionLabels, optionLabelStyle: optionStyle } : {}),
     correctOption: parsedAns.letter, // NEVER guesses 'A' when missing
     explanation: explanationLines.join('\n').trim(),
     subject,
@@ -1012,6 +1079,21 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
 function classifyStructuredStem(lines, fullStemText) {
   const joined = lines.join('\n');
 
+  const hasAssertion = /(?:^|\n)\s*(?:[•\-*]\s*)?Assertion\s*(?:\(\s*A\s*\))?\s*[:\-]/i.test(joined);
+  const hasReason = /(?:^|\n)\s*(?:[•\-*]\s*)?Reason\s*(?:\(\s*R\s*\))?\s*[:\-]/i.test(joined);
+  const hasStatement1 = /(?:^|\n)\s*(?:[•\-*]\s*)?Statement\s*(?:I|1)\s*[:\-]/i.test(joined);
+  const hasStatement2 = /(?:^|\n)\s*(?:[•\-*]\s*)?Statement\s*(?:II|2)\s*[:\-]/i.test(joined);
+  const hasConflictingTypeMarkers = (hasAssertion || hasReason) && (hasStatement1 || hasStatement2);
+  if (hasConflictingTypeMarkers) {
+    return {
+      questionType: 'standard_mcq',
+      questionText: fullStemText,
+      questionData: null,
+      passage: null,
+      ambiguousStructure: true,
+    };
+  }
+
   // 1. Two-Statement Evaluation: Statement I / Statement II (or Statement 1 / Statement 2)
   const s1Match = joined.match(/(?:^|\n)\s*(?:[•\-*]\s*)?Statement\s*(?:I|1)\s*[:\-]\s*(.+?)(?=(?:\n\s*(?:[•\-*]\s*)?Statement\s*(?:II|2)\s*[:\-]))/is);
   const s2Match = joined.match(/(?:^|\n)\s*(?:[•\-*]\s*)?Statement\s*(?:II|2)\s*[:\-]\s*([\s\S]+)$/i);
@@ -1028,6 +1110,7 @@ function classifyStructuredStem(lines, fullStemText) {
         statement2: s2Match[1].replace(/\n+/g, ' ').trim(),
       },
       passage: null,
+      ambiguousStructure: false,
     };
   }
 
@@ -1047,6 +1130,18 @@ function classifyStructuredStem(lines, fullStemText) {
         reason: reasonMatch[1].replace(/\n+/g, ' ').trim(),
       },
       passage: null,
+      ambiguousStructure: false,
+    };
+  }
+
+  // Partial/incomplete Assertion-Reason or Two-Statement markers -> flag ambiguous structure instead of guessing
+  if (hasAssertion !== hasReason || hasStatement1 !== hasStatement2) {
+    return {
+      questionType: 'standard_mcq',
+      questionText: fullStemText,
+      questionData: null,
+      passage: null,
+      ambiguousStructure: true,
     };
   }
 
@@ -1072,8 +1167,16 @@ function classifyStructuredStem(lines, fullStemText) {
           subStatements: subItems,
         },
         passage: null,
+        ambiguousStructure: false,
       };
     }
+    return {
+      questionType: 'standard_mcq',
+      questionText: fullStemText,
+      questionData: null,
+      passage: null,
+      ambiguousStructure: true,
+    };
   }
 
   // 4. Multiple-Statement Selection (ordered I., II., III., IV. OR A., B., C., D., E.)
@@ -1411,6 +1514,22 @@ function normalizeAiQuestionObject(item, fallbackIdx) {
     if (!uncertainFields.includes('questionText')) uncertainFields.push('questionText');
   }
 
+  const rawOptionLabels = (item.optionLabels && typeof item.optionLabels === 'object') ? item.optionLabels : null;
+  const optionLabels = rawOptionLabels
+    ? {
+        A: String(rawOptionLabels.A ?? rawOptionLabels.a ?? 'A').trim() || 'A',
+        B: String(rawOptionLabels.B ?? rawOptionLabels.b ?? 'B').trim() || 'B',
+        C: String(rawOptionLabels.C ?? rawOptionLabels.c ?? 'C').trim() || 'C',
+        D: String(rawOptionLabels.D ?? rawOptionLabels.d ?? 'D').trim() || 'D',
+      }
+    : null;
+  const rawLabelStyle = typeof item.optionLabelStyle === 'string'
+    ? item.optionLabelStyle.trim().toLowerCase()
+    : null;
+  const optionLabelStyle = ['alpha', 'numeric', 'roman'].includes(rawLabelStyle)
+    ? rawLabelStyle
+    : null;
+
   const needsReview = Boolean(item.needsReview) || reviewReasons.length > 0;
   return {
     questionNumber: Number.isFinite(Number(item.questionNumber)) ? Number(item.questionNumber) : (fallbackIdx + 1),
@@ -1424,6 +1543,8 @@ function normalizeAiQuestionObject(item, fallbackIdx) {
     imageCaption: item.imageCaption ? String(item.imageCaption).trim() : null,
     optionImages: item.optionImages ?? null,
     options,
+    ...(optionLabels ? { optionLabels } : {}),
+    ...(optionLabelStyle ? { optionLabelStyle } : {}),
     correctOption,
     explanation: item.explanation ? String(item.explanation).trim() : '',
     subject: item.subject ? String(item.subject).trim() : null,
@@ -1514,7 +1635,42 @@ function extractFromSpreadsheet(buffer) {
     if (!questionText) continue;
 
     const rawType = getVal(['questiontype', 'question type', 'type']);
-    const questionType = normalizeQuestionType(rawType) || 'standard_mcq';
+    const imageUrlVal = getVal(['imageurl', 'image url', 'image']);
+    const s1Col = getVal(['statement1', 'statement 1', 'statement i', 'statementi']);
+    const s2Col = getVal(['statement2', 'statement 2', 'statement ii', 'statementii']);
+    const assertCol = getVal(['assertion', 'assertion (a)']);
+    const reasonCol = getVal(['reason', 'reason (r)']);
+    const stmtsCol = getVal(['statements', 'multiple statements']);
+    const mainStmtCol = getVal(['mainstatement', 'main statement', 'statement']);
+    const subCol = getVal(['substatements', 'assumptions', 'conclusions', 'arguments']);
+    const caseCol = getVal(['casedescription', 'case description', 'case', 'vignette']);
+
+    let questionType = rawType ? normalizeQuestionType(rawType) : null;
+    let autoClassified = null;
+    if (!questionType) {
+      if (assertCol || reasonCol) {
+        questionType = 'assertion_reason';
+      } else if (s1Col || s2Col) {
+        questionType = 'two_statement';
+      } else if (stmtsCol) {
+        questionType = 'multiple_statement';
+      } else if (mainStmtCol && subCol) {
+        if (getVal(['assumptions'])) questionType = 'statement_assumption';
+        else if (getVal(['conclusions'])) questionType = 'statement_conclusion';
+        else questionType = 'statement_argument';
+      } else if (caseCol) {
+        questionType = 'clinical_case';
+      } else {
+        autoClassified = classifyStructuredStem(
+          questionText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+          questionText
+        );
+        questionType = autoClassified.questionType;
+        if (imageUrlVal && questionType === 'standard_mcq' && !autoClassified.ambiguousStructure) {
+          questionType = 'image_based';
+        }
+      }
+    }
     const options = {
       A: getVal(['optiona', 'option a', 'a', 'option1']),
       B: getVal(['optionb', 'option b', 'b', 'option2']),
@@ -1525,39 +1681,36 @@ function extractFromSpreadsheet(buffer) {
     const rawAns = getVal(['correctoption', 'correct option', 'answer', 'correct answer', 'ans']);
     const parsedAns = parseExplicitCorrectAnswer(rawAns);
 
-    let questionData = null;
-    if (questionType === 'two_statement') {
-      const s1 = getVal(['statement1', 'statement 1', 'statement i', 'statementi']);
-      const s2 = getVal(['statement2', 'statement 2', 'statement ii', 'statementii']);
-      if (s1 || s2) questionData = { statement1: s1, statement2: s2 };
-    } else if (questionType === 'assertion_reason') {
-      const a = getVal(['assertion', 'assertion (a)']);
-      const rsn = getVal(['reason', 'reason (r)']);
-      if (a || rsn) questionData = { assertion: a, reason: rsn };
-    } else if (questionType === 'multiple_statement') {
-      const stmtsRaw = getVal(['statements', 'multiple statements']);
-      if (stmtsRaw) {
-        const list = stmtsRaw.split(/\n|\|\|/).map((s) => s.trim()).filter(Boolean);
-        questionData = { statements: list.map((text, idx) => ({ label: ['I', 'II', 'III', 'IV', 'V', 'VI'][idx] || String(idx + 1), text })) };
-      }
-    } else if (['statement_assumption', 'statement_conclusion', 'statement_argument'].includes(questionType)) {
-      const mainStatement = getVal(['mainstatement', 'main statement', 'statement']);
-      const subRaw = getVal(['substatements', 'assumptions', 'conclusions', 'arguments']);
-      if (mainStatement || subRaw) {
-        const list = subRaw.split(/\n|\|\|/).map((s) => s.trim()).filter(Boolean);
-        questionData = {
-          mainStatement,
-          subStatementKind: questionType.replace('statement_', ''),
-          subStatements: list.map((text, idx) => ({ label: ['I', 'II', 'III', 'IV'][idx] || String(idx + 1), text })),
-        };
-      }
-    } else if (questionType === 'clinical_case') {
-      const caseDescription = getVal(['casedescription', 'case description', 'case', 'vignette']);
-      if (caseDescription) questionData = { caseDescription };
+    let questionData = autoClassified?.questionData || null;
+    let passageVal = getVal(['passage']) || autoClassified?.passage || null;
+    let resolvedQuestionText = (autoClassified && autoClassified.questionType !== 'standard_mcq' && autoClassified.questionText)
+      ? autoClassified.questionText
+      : questionText;
+    if (questionType === 'two_statement' && (s1Col || s2Col)) {
+      questionData = { statement1: s1Col, statement2: s2Col };
+    } else if (questionType === 'assertion_reason' && (assertCol || reasonCol)) {
+      questionData = { assertion: assertCol, reason: reasonCol };
+    } else if (questionType === 'multiple_statement' && stmtsCol) {
+      const list = stmtsCol.split(/\n|\|\|/).map((s) => s.trim()).filter(Boolean);
+      questionData = { statements: list.map((text, idx) => ({ label: ['I', 'II', 'III', 'IV', 'V', 'VI'][idx] || String(idx + 1), text })) };
+    } else if (['statement_assumption', 'statement_conclusion', 'statement_argument'].includes(questionType) && (mainStmtCol || subCol)) {
+      const list = subCol.split(/\n|\|\|/).map((s) => s.trim()).filter(Boolean);
+      questionData = {
+        mainStatement: mainStmtCol,
+        subStatementKind: questionType.replace('statement_', ''),
+        subStatements: list.map((text, idx) => ({ label: ['I', 'II', 'III', 'IV'][idx] || String(idx + 1), text })),
+      };
+    } else if (questionType === 'clinical_case' && caseCol) {
+      questionData = { caseDescription: caseCol };
+      if (!passageVal) passageVal = caseCol;
     }
 
     const reviewReasons = [];
     const uncertainFields = [];
+    if (autoClassified?.ambiguousStructure) {
+      reviewReasons.push('ambiguous_question_structure');
+      uncertainFields.push('questionType');
+    }
     if (!parsedAns.letter) {
       reviewReasons.push('missing_correct_answer');
       uncertainFields.push('correctOption');
@@ -1573,11 +1726,11 @@ function extractFromSpreadsheet(buffer) {
       questionNumber: questions.length + 1,
       sourceQuestionId: getVal(['questionid', 'question id', 'qid']) || null,
       questionType,
-      questionText,
+      questionText: resolvedQuestionText,
       questionData,
-      passage: getVal(['passage']) || null,
+      passage: passageVal,
       tableData: null,
-      imageUrl: getVal(['imageurl', 'image url', 'image']) || null,
+      imageUrl: imageUrlVal || null,
       imageCaption: getVal(['imagecaption', 'image caption']) || null,
       optionImages: null,
       options,
@@ -1667,11 +1820,14 @@ async function extractQuestionsFromPaper(file, options = {}) {
   // 4. DOCX
   if (fileName.endsWith('.docx')) {
     const docx = extractDocxContent(buffer);
-    const stream = docx.items.map((it, idx) => {
-      if (it.type === 'text') return { kind: 'text', pageNumber: 1, y: 10000 - idx, text: it.text };
-      if (it.type === 'image') return { kind: 'image', pageNumber: 1, y: 10000 - idx, image: { ...it, width: 400, height: 200 } };
-      return null;
-    }).filter(Boolean);
+    const stream = [];
+    docx.items.forEach((it, idx) => {
+      if (it.type === 'text') {
+        stream.push({ kind: 'text', pageNumber: 1, y: 10000 - idx, text: it.text });
+      } else if (it.type === 'image') {
+        stream.push({ kind: 'image', pageNumber: 1, y: 10000 - idx, image: { ...it, width: 400, height: 200 } });
+      }
+    });
 
     const { stream: cleanedStream, ignoredNoiseCount } = buildUnifiedDocumentStream([
       {

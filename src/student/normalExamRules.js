@@ -158,6 +158,8 @@ function evaluateSubmittedAnswers(questions, answers, marksPerQuestion, negative
     if (question?.passage) answerEntry.passage = question.passage;
     if (question?.imageUrl) answerEntry.imageUrl = question.imageUrl;
     if (question?.imageCaption) answerEntry.imageCaption = question.imageCaption;
+    if (question?.optionLabels) answerEntry.optionLabels = question.optionLabels;
+    if (question?.optionLabelStyle) answerEntry.optionLabelStyle = question.optionLabelStyle;
     if (question?.optionImages) answerEntry.optionImages = question.optionImages;
     if (question?.tableData) answerEntry.tableData = question.tableData;
     return answerEntry;

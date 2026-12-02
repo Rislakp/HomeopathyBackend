@@ -832,6 +832,17 @@ function validateAndSanitizeQuestion(q, index = 0) {
       ? Number(q.questionNumber)
       : null,
     sourceQuestionId: normalizeOptionalString(q.sourceQuestionId),
+    optionLabels: (q.optionLabels && typeof q.optionLabels === 'object' && !Array.isArray(q.optionLabels))
+      ? {
+          A: String(q.optionLabels.A || 'A').trim(),
+          B: String(q.optionLabels.B || 'B').trim(),
+          C: String(q.optionLabels.C || 'C').trim(),
+          D: String(q.optionLabels.D || 'D').trim(),
+        }
+      : null,
+    optionLabelStyle: ['alpha', 'numeric', 'roman'].includes(String(q.optionLabelStyle || '').trim().toLowerCase())
+      ? String(q.optionLabelStyle).trim().toLowerCase()
+      : null,
     ...(reviewRes.tracked ? reviewRes.fields : {}),
   };
 
@@ -1063,6 +1074,12 @@ function mergeQuestionUpdate(existingObj, patchObj) {
   // Preserve sourceQuestionId unless explicitly overwritten by caller
   if (!Object.prototype.hasOwnProperty.call(patch, 'sourceQuestionId') && existing.sourceQuestionId !== undefined) {
     merged.sourceQuestionId = existing.sourceQuestionId;
+  }
+  if (!Object.prototype.hasOwnProperty.call(patch, 'optionLabels') && existing.optionLabels !== undefined) {
+    merged.optionLabels = existing.optionLabels;
+  }
+  if (!Object.prototype.hasOwnProperty.call(patch, 'optionLabelStyle') && existing.optionLabelStyle !== undefined) {
+    merged.optionLabelStyle = existing.optionLabelStyle;
   }
 
   const tracked = isExtractionTrackedQuestion(existing) || isExtractionTrackedQuestion(patch);
@@ -1327,7 +1344,7 @@ async function createExtractionProvenanceSession({ questions, user, fileName = '
   return { extractionSessionId, expiresAt, questions: boundQuestions };
 }
 
-async function verifyAndBindExtractionProvenance(questions, { extractionSessionId, ExtractionSession }) {
+async function verifyAndBindExtractionProvenance(questions, { extractionSessionId, ExtractionSession, examId = null }) {
   if (!Array.isArray(questions)) return { valid: true, questions };
 
   const sessionMap = new Map();
@@ -1381,6 +1398,12 @@ async function verifyAndBindExtractionProvenance(questions, { extractionSessionI
             error: `Question ${i + 1}: extraction session has expired.`,
           };
         }
+        if (session.boundExamId && String(session.boundExamId) !== String(examId || '')) {
+          return {
+            valid: false,
+            error: `Question ${i + 1}: extraction session is already bound to another exam.`,
+          };
+        }
         const matchedItem = Array.isArray(session.items)
           ? session.items.find((item) => item.extractedQuestionId === qEid)
           : null;
@@ -1409,14 +1432,19 @@ async function verifyAndBindExtractionProvenance(questions, { extractionSessionI
       }
     }
 
-    // Check if an extracted question had its provenance stripped (match by contentHash against active sessions)
+    // Check if an extracted question had its provenance stripped (match by contentHash or sourceQuestionId against active sessions)
     if (Array.isArray(activeSessions) && activeSessions.length > 0) {
       const hash = computeQuestionContentHash(q);
+      const qSourceId = normalizeOptionalString(q.sourceQuestionId);
       let matchedSession = null;
       let matchedItem = null;
       for (const s of activeSessions) {
+        if (s.boundExamId && String(s.boundExamId) !== String(examId || '')) continue;
         const found = Array.isArray(s.items)
-          ? s.items.find((item) => !item.invalidated && item.contentHash === hash)
+          ? s.items.find((item) => !item.invalidated && (
+              item.contentHash === hash ||
+              (qSourceId && item.sourceQuestionId && String(item.sourceQuestionId) === qSourceId)
+            ))
           : null;
         if (found) {
           matchedSession = s;
@@ -1443,10 +1471,56 @@ async function verifyAndBindExtractionProvenance(questions, { extractionSessionI
       }
     }
 
+    // Reject questions that carry extraction-workflow evidence without valid provenance
+    const hasExtractionEvidence = q.isExtracted === true ||
+      (q.extractionConfidence !== undefined && q.extractionConfidence !== null) ||
+      (Array.isArray(q.reviewReasons) && q.reviewReasons.length > 0) ||
+      (Array.isArray(q.uncertainFields) && q.uncertainFields.length > 0) ||
+      q.needsReview !== undefined ||
+      q.approved !== undefined ||
+      Boolean(q.reviewedBy) ||
+      Boolean(q.reviewedAt);
+    if (hasExtractionEvidence) {
+      return {
+        valid: false,
+        error: `Question ${i + 1}: extraction provenance (extractionSessionId and extractedQuestionId) is required for extracted questions.`,
+      };
+    }
+
     bound.push(q);
   }
 
   return { valid: true, questions: bound };
+}
+
+async function bindExtractionSessionsToExam(questions, { ExtractionSession, examId }) {
+  if (!examId || !Array.isArray(questions) || questions.length === 0) {
+    return { valid: true };
+  }
+  if (!isModelActiveForQueries(ExtractionSession, 'updateOne')) {
+    return { valid: true };
+  }
+  const sessionIds = [...new Set(
+    questions
+      .map((q) => normalizeOptionalString(q && q.extractionSessionId))
+      .filter(Boolean)
+  )];
+  for (const sid of sessionIds) {
+    const res = await ExtractionSession.updateOne(
+      {
+        extractionSessionId: sid,
+        $or: [{ boundExamId: null }, { boundExamId: String(examId) }],
+      },
+      { $set: { boundExamId: String(examId) } }
+    );
+    if (res && res.matchedCount === 0) {
+      return {
+        valid: false,
+        error: 'Extraction session is already bound to another exam.',
+      };
+    }
+  }
+  return { valid: true };
 }
 
 function applyValidatedQuestionToSubDoc(qSubDoc, validatedQuestion) {
@@ -1466,6 +1540,8 @@ function applyValidatedQuestionToSubDoc(qSubDoc, validatedQuestion) {
   qSubDoc.topic = validatedQuestion.topic;
   qSubDoc.questionNumber = validatedQuestion.questionNumber;
   qSubDoc.sourceQuestionId = validatedQuestion.sourceQuestionId ?? null;
+  qSubDoc.optionLabels = validatedQuestion.optionLabels ?? null;
+  qSubDoc.optionLabelStyle = validatedQuestion.optionLabelStyle ?? null;
   if (isExtractionTrackedQuestion(validatedQuestion)) {
     qSubDoc.isExtracted = validatedQuestion.isExtracted;
     qSubDoc.extractionSessionId = validatedQuestion.extractionSessionId;
@@ -1495,6 +1571,7 @@ module.exports = {
   computeQuestionContentHash,
   createExtractionProvenanceSession,
   verifyAndBindExtractionProvenance,
+  bindExtractionSessionsToExam,
   mergeQuestionUpdate,
   mergeExamQuestionsWithExisting,
   applyValidatedQuestionToSubDoc,

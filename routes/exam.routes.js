@@ -27,7 +27,12 @@ const upload = multer({
   fileFilter: (req, file, cb) => {
     // Accept PDF, Images, CSV, XLSX, XLS plus DOCX/TXT extraction formats
     const name = file.originalname || '';
-    if (/\.(pdf|png|jpg|jpeg|webp|csv|xlsx|xls)$/i.test(name) || /\.(docx|txt)$/i.test(name)) {
+    const mime = (file.mimetype || '').toLowerCase().split(';')[0].trim();
+    if (
+      /\.(pdf|png|jpg|jpeg|webp|csv|xlsx|xls)$/i.test(name) ||
+      /\.(docx|txt)$/i.test(name) ||
+      mime === 'text/plain'
+    ) {
       cb(null, true);
     } else {
       cb(new Error('Invalid file type.'), false);

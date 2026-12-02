@@ -1,0 +1,142 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { extractQuestionsFromPaper } = require('../utils/questionPaperExtractor');
+
+test('12-question mixed TXT with ### Question headings extracts all 12 independently with numbers', async () => {
+  const txt = [
+    '### Question 1',
+    'What is the capital of India?',
+    'A) Mumbai',
+    'B) New Delhi',
+    'C) Kolkata',
+    'D) Chennai',
+    'Answer: B',
+    '',
+    '### Question 2',
+    'Which is the largest planet?',
+    '1) Earth',
+    '2) Mars',
+    '3) Jupiter',
+    '4) Venus',
+    'Answer: 3',
+    '',
+    '### Question 3',
+    'Which gas is essential for respiration?',
+    'i) Nitrogen',
+    'ii) Oxygen',
+    'iii) Argon',
+    'iv) Neon',
+    'Answer: ii',
+    '',
+    'Question 4',
+    'Statement I: All remedies are tested on healthy provers.',
+    'Statement II: Proving records symptoms systematically.',
+    'A) Both statements are true',
+    'B) Both statements are false',
+    'C) Only Statement I is true',
+    'D) Only Statement II is true',
+    'Answer: A',
+    '',
+    '5. A 35-year-old patient presents with dry cough worse at night.',
+    'A) Bryonia',
+    'B) Drosera',
+    'C) Phosphorus',
+    'D) Pulsatilla',
+    'Answer: B',
+    '',
+    '### Question 6',
+    'Statement: Regular exercise improves cardiovascular health.',
+    'Assumption I: Cardiovascular health can be influenced by lifestyle.',
+    'Assumption II: Everyone enjoys running.',
+    'A) Only Assumption I is implicit',
+    'B) Only Assumption II is implicit',
+    'C) Both are implicit',
+    'D) Neither is implicit',
+    'Answer: A',
+    '',
+    '### Question 7',
+    'Statement: All doctors are graduates. Some graduates are researchers.',
+    'Conclusion I: Some doctors are researchers.',
+    'Conclusion II: All doctors are graduates.',
+    'A) Only I follows',
+    'B) Only II follows',
+    'C) Both follow',
+    'D) Neither follows',
+    'Answer: B',
+    '',
+    '### Question 8',
+    'Identify the organ shown in the diagram.',
+    '[Image: https://cdn.whitecoat.academy/diagrams/heart.png]',
+    'A) Liver',
+    'B) Heart',
+    'C) Kidney',
+    'D) Lung',
+    'Answer: B',
+    '',
+    '### Question 9',
+    'Which remedy is indicated for acute shock?',
+    '1. Aconite',
+    '2. Arnica',
+    '3. Belladonna',
+    '4. Gelsemium',
+    'Answer: 1',
+    '',
+    '### Question 10',
+    'Question with missing answer:',
+    'A) Option 1',
+    'B) Option 2',
+    'C) Option 3',
+    'D) Option 4',
+    '',
+    '### Question 11',
+    'Select the correct Roman option:',
+    'i. First',
+    'ii. Second',
+    'iii. Third',
+    'iv. Fourth',
+    'Answer: iv',
+    '',
+    '### Question 12',
+    'Final question in mixed TXT:',
+    'A) Alpha',
+    'B) Beta',
+    'C) Gamma',
+    'D) Delta',
+    'Answer: D',
+  ].join('\n');
+
+  const res = await extractQuestionsFromPaper({
+    buffer: Buffer.from(txt, 'utf8'),
+    originalname: 'mixed-12.txt',
+    mimetype: 'text/plain',
+  });
+
+  assert.equal(res.questions.length, 12);
+  assert.deepEqual(
+    res.questions.map((q) => q.questionNumber),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+  );
+  assert.equal(res.questions[0].correctOption, 'B');
+  assert.equal(res.questions[1].correctOption, 'C');
+  assert.equal(res.questions[1].optionLabelStyle, 'numeric');
+  assert.equal(res.questions[2].correctOption, 'B');
+  assert.equal(res.questions[2].optionLabelStyle, 'roman');
+  assert.equal(res.questions[9].correctOption, null);
+  assert.equal(res.questions[9].needsReview, true);
+  assert.equal(res.questions[10].correctOption, 'D');
+  assert.equal(res.questions[11].correctOption, 'D');
+});
+
+test('Existing demo statement questions.txt continues to extract 8 questions', async () => {
+  const demoPath = 'C:/Users/admin/Desktop/wca/demo/demo statement questions.txt';
+  if (!fs.existsSync(demoPath)) return;
+  const buf = fs.readFileSync(demoPath);
+  const res = await extractQuestionsFromPaper({
+    buffer: buf,
+    originalname: 'demo statement questions.txt',
+    mimetype: 'text/plain',
+  });
+  assert.equal(res.questions.length, 8);
+});
