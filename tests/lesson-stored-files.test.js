@@ -30,3 +30,30 @@ test('an old file stored on this server under /uploads is kept', (t) => {
   assert.equal(hasStoredFile({ title: 'old', url: `https://api.whitecoat.academy/uploads/${name}` }), true);
   assert.equal(hasStoredFile({ title: 'escape', url: '/uploads/../server.js' }), false);
 });
+
+test('students do not get file entries that were never stored (lesson "mo")', async () => {
+  const { addSignedS3MediaUrls, getCurriculumItems } = require('../controllers/studentCurriculumController');
+  const course = {
+    courseId: 'CRS-000090',
+    modules: [{
+      _id: 'm1',
+      lessons: [{
+        _id: 'l1',
+        lessonTitle: 'mo',
+        lessonType: 'PDF Notes',
+        pdfNotes: [
+          { title: 'pg 5 Q.pdf', url: 'https://api.whitecoat.academy/uploads/pg 5 Q.pdf' },
+          { title: 'mo', url: 'pg 5 Q.pdf' },
+          { title: 'notes.pdf', storageProvider: 's3', s3Key: 'pdfs/1796100000000-abcd1234-notes.pdf' },
+        ],
+      }],
+    }],
+  };
+  if (typeof getCurriculumItems === 'function') {
+    assert.equal(getCurriculumItems(JSON.parse(JSON.stringify(course))).length, 1, 'progress counts only the stored PDF');
+  }
+  const served = await addSignedS3MediaUrls(JSON.parse(JSON.stringify(course)));
+  const notes = served.modules[0].lessons[0].pdfNotes;
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].title, 'notes.pdf');
+});
