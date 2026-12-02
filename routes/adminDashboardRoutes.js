@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { getDashboardStats, getRecentActivities } = require('../controllers/adminDashboardController');
+const { getAdminHistory } = require('../controllers/adminHistoryController');
 const adminAuthMiddleware = require('../middleware/adminAuthMiddleware');
 const { requireAdmin } = require('../middleware/rbac');
 
@@ -37,5 +38,6 @@ router.get('/dashboard-stats', protectAdmin, getDashboardStats);
  * @access  Private (Admin / Superadmin)
  */
 router.get('/activities', protectAdmin, getRecentActivities);
+router.get('/history', protectAdmin, getAdminHistory);
 
 module.exports = router;

@@ -11,6 +11,7 @@ const {
 const { verifyStudentCourseAccess } = require('../utils/courseAccessHelper');
 const { parsePaginationParams, buildPaginationResponse } = require('../utils/pagination');
 const { normalizeS3Reference, signS3Reference } = require('../utils/s3MediaSigner');
+const { logAdminEvent, logStudentEvent } = require('../services/activityLogService');
 
 const parseDurationInSeconds = (val) => {
   if (val === null || val === undefined || val === '') return 0;
@@ -359,6 +360,19 @@ exports.createRecording = async (req, res) => {
 
     await recording.save();
 
+    void logAdminEvent(req, {
+      actionType: 'live_class_created',
+      category: 'live_class',
+      title: 'Live class session created',
+      description: `Scheduled/created live class "${recording.lessonTitle || 'Live session'}"${recording.courseName ? ` in ${recording.courseName}` : ''}`,
+      metadata: {
+        recordingId: String(recording._id),
+        lessonTitle: recording.lessonTitle || '',
+        courseName: recording.courseName || '',
+        status: recording.status || 'pending',
+      },
+    });
+
     const formattedRecording = await formatRecordingDocument(recording);
     const activeVideoUrl = formattedRecording.recordedVideoUrl || initialRecordedVideoUrl;
     const finalKey = recording.s3Key || formattedRecording.s3Key || '';
@@ -556,6 +570,23 @@ exports.getRecordingById = async (req, res) => {
       if (!hasAccess) {
         return res.status(403).json({ success: false, message: 'You are not authorized to access this live class.' });
       }
+
+      void logStudentEvent(req, {
+        actorId: String(student._id),
+        actorName: student.name || student.email || 'Student',
+        actorEmail: student.email || '',
+        actionType: 'live_class_viewed',
+        category: 'live_class',
+        title: 'Live class watched',
+        description: `${student.name || student.email || 'Student'} watched "${recording.lessonTitle || 'Live class'}"${recording.courseName ? ` in ${recording.courseName}` : ''}`,
+        dedupeWindowMs: 120000,
+        dedupeKey: String(recording._id),
+        metadata: {
+          recordingId: String(recording._id),
+          lessonTitle: recording.lessonTitle || '',
+          courseName: recording.courseName || '',
+        },
+      });
     }
 
     return res.status(200).json({
@@ -921,6 +952,18 @@ exports.deleteRecording = async (req, res) => {
 
     // 5. Only remove MongoDB record after storage cleanup succeeds or is confirmed non-existent
     await Recording.findByIdAndDelete(recording._id);
+
+    void logAdminEvent(req, {
+      actionType: 'live_class_deleted',
+      category: 'live_class',
+      title: 'Live class deleted',
+      description: `Deleted live recording "${recording.lessonTitle || recording._id}"`,
+      metadata: {
+        recordingId: String(recording._id),
+        lessonTitle: recording.lessonTitle || '',
+        courseName: recording.courseName || '',
+      },
+    });
 
     return res.status(200).json({
       success: true,

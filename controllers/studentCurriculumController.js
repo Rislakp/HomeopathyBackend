@@ -10,6 +10,7 @@ const { verifyStudentCourseAccess } = require('../utils/courseAccessHelper');
 const { logActivity } = require('../utils/activityLogger');
 const { signS3Reference, normalizeS3Reference, resolveMediaRecord } = require('../utils/s3MediaSigner');
 const { calculateCourseTotalDurationMinutes } = require('../utils/courseDurationHelper');
+const { hasStoredFile, dropUnstoredLessonFiles, FILE_LISTS } = require('../utils/storedFile');
 const {
   attachVerifiedHlsStream: attachVerifiedHlsMetadata,
   attachCurriculumHlsCookies,
@@ -220,6 +221,7 @@ const addSignedS3MediaUrls = async (course) => {
   }
   for (const moduleItem of course.modules || []) {
     for (const lesson of moduleItem.lessons || []) {
+      dropUnstoredLessonFiles(lesson);
       for (const [field, type] of [['videoParts', undefined], ['pdfNotes', 'application/pdf'], ['assignments', undefined], ['attachments', undefined]]) {
         if (Array.isArray(lesson[field])) {
           lesson[field] = await Promise.all(lesson[field].map(async (resource) => {
@@ -450,7 +452,11 @@ function getCurriculumItems(course) {
       const lessonId = lesson._id ? lesson._id.toString() : String(lesson.id || '');
       let hasSubResources = false;
       for (const arrayKey of RESOURCE_ARRAYS) {
-        const resources = lesson[arrayKey];
+        const rawResources = lesson[arrayKey];
+        // Files that were never stored are not shown, so they are not counted either.
+        const resources = Array.isArray(rawResources) && FILE_LISTS.includes(arrayKey)
+          ? rawResources.filter(hasStoredFile)
+          : rawResources;
         if (!Array.isArray(resources) || resources.length === 0) continue;
         hasSubResources = true;
         resources.forEach((resource, idx) => {
@@ -668,6 +674,7 @@ function formatCourseForStudent(courseDoc) {
             }
           }
 
+          dropUnstoredLessonFiles(les);
           ['videoParts', 'pdfNotes', 'assignments', 'attachments'].forEach((resKey) => {
             if (Array.isArray(les[resKey])) {
               les[resKey] = les[resKey].map((resItem) => {
@@ -831,13 +838,18 @@ const getMyCourses = async (req, res) => {
         totalModules: Array.isArray(formattedCourse.modules) ? formattedCourse.modules.length : (c.modules ? c.modules.length : totalModules),
         totalLessons: summary.totalLessons,
         completedLessons: summary.completedLessons,
+        totalItems: summary.totalItems,
+        completedItems: summary.completedItems,
         completedLessonIds: summary.completedLessonIds,
         completedItemIds: summary.completedItemIds,
         completionPercentage: summary.completionPercentage,
-        progressPercentage: summary.completionPercentage,
+        progressPercentage: summary.progressPercentage ?? summary.completionPercentage,
         percentage: summary.percentage,
         progress: summary.progress,
         status: summary.status,
+        progressStatus: summary.status,
+        publicationStatus: formattedCourse.status || 'Published',
+        isEnrolled: Boolean(student),
         studyTimeSeconds: summary.studyTimeSeconds,
         studyTimeHours: summary.studyTimeHours,
         summary: summary,
@@ -1039,6 +1051,23 @@ const getMyCourseContent = async (req, res) => {
     formattedCourse.totalDurationMinutes = calculateCourseTotalDurationMinutes(formattedCourse);
 
     attachCurriculumHlsCookies(res, formattedCourse);
+    if (student) {
+      const studentDisplay = student.name || student.fullName || student.email || 'Student';
+      const courseTitleText = course.courseTitle || course.title || 'a course';
+      void logActivity({
+        title: 'Course opened',
+        description: `${studentDisplay} opened ${courseTitleText}`,
+        type: 'student_learning',
+        actorType: 'student',
+        actorName: studentDisplay,
+        actorEmail: student.email || '',
+        action: 'course_viewed',
+        actor: student._id,
+        courseId: course._id,
+        metadata: { courseName: courseTitleText },
+        dedupeWindowMs: 120000,
+      });
+    }
     return res.status(200).json({
       success: true,
       data: {
@@ -1244,17 +1273,27 @@ const updateLessonProgress = async (req, res) => {
           ? 'video_watched'
           : 'lesson_progressed';
     const studentName = student?.name || student?.fullName || student?.email || 'A student';
+    const lessonTitleText = lessonItems[0]?.lesson?.lessonTitle || 'a lesson';
+    const courseTitleText = course.courseTitle || course.title || 'a course';
 
     await logActivity({
-      title: action === 'lesson_completed' ? 'Lesson completed' : action === 'pdf_viewed' ? 'PDF viewed' : 'Lesson activity',
-      description: `${studentName} ${action === 'lesson_completed' ? 'completed' : action === 'pdf_viewed' ? 'viewed material in' : 'continued'} ${lessonItems[0]?.lesson?.lessonTitle || 'a lesson'} in ${course.courseTitle || 'a course'}`,
+      title: action === 'lesson_completed' ? 'Lesson completed' : action === 'pdf_viewed' ? 'PDF viewed' : action === 'video_watched' ? 'Video watched' : 'Lesson viewed',
+      description: `${studentName} ${action === 'lesson_completed' ? 'completed' : action === 'pdf_viewed' ? 'viewed material in' : 'watched'} ${lessonTitleText} in ${courseTitleText}`,
       type: 'student_learning',
+      actorType: 'student',
+      actorName: studentName,
+      actorEmail: student?.email || '',
       action,
       actor: studentIdToUse,
       courseId: course._id,
       moduleId: String(moduleId),
       lessonId: String(lessonId),
-      metadata: { activeTimeSeconds: activeDeltaSeconds, watchedPercent: progress.watchedPercent || 0 },
+      metadata: {
+        courseName: courseTitleText,
+        lessonTitle: lessonTitleText,
+        activeTimeSeconds: activeDeltaSeconds,
+        watchedPercent: progress.watchedPercent || 0,
+      },
     });
 
     const allContentDocs = await ContentItemProgress.find({ studentId: studentIdToUse, courseId: course._id }).lean();
@@ -1618,16 +1657,27 @@ const updateContentItemProgress = async (req, res) => {
     const summary = await saveCourseSummary(studentIdToUse, course, allContentProgress);
 
     const studentName = student?.name || student?.fullName || student?.email || 'A student';
+    const itemTitle = targetItem.title || targetItem.lessonTitle || resolvedItemType;
+    const courseTitleText = course.courseTitle || course.title || 'a course';
     await logActivity({
-      title: isCompleted ? 'Content item completed' : 'Content item progress updated',
-      description: `${studentName} ${isCompleted ? 'completed' : 'interacted with'} a ${resolvedItemType} in ${course.courseTitle || 'a course'}`,
+      title: isCompleted ? 'Lesson item completed' : 'Lesson item viewed',
+      description: `${studentName} ${isCompleted ? 'completed' : 'opened'} ${itemTitle} in ${courseTitleText}`,
       type: 'student_learning',
+      actorType: 'student',
+      actorName: studentName,
+      actorEmail: student?.email || '',
       action: isCompleted ? 'content_item_completed' : 'content_item_progressed',
       actor: studentIdToUse,
       courseId: course._id,
       moduleId: targetItem.moduleId,
       lessonId: targetItem.lessonId,
-      metadata: { itemId: targetItem.itemId, itemType: resolvedItemType, activeTimeSeconds: activeSeconds },
+      metadata: {
+        itemId: targetItem.itemId,
+        itemType: resolvedItemType,
+        lessonTitle: itemTitle,
+        courseName: courseTitleText,
+        activeTimeSeconds: activeSeconds,
+      },
     });
 
     return res.status(200).json({

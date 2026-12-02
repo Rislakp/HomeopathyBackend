@@ -12,6 +12,7 @@ const { getS3KeyFromUrl } = require('../services/s3Service');
 const { calculateCourseTotalDurationMinutes } = require('../utils/courseDurationHelper');
 const VideoConversion = require('../models/VideoConversion');
 const { attachVerifiedMp4Fallback, attachVerifiedM4vRendition } = require('./studentCurriculumController');
+const { logAdminEvent } = require('../services/activityLogService');
 
 
 const ALLOWED_VIDEO_FORMATS = ['mp4', 'mov', 'avi', 'mkv', 'flv', 'wmv', 'm4v'];
@@ -357,6 +358,8 @@ const getResourceKey = (item) => {
   return '';
 };
 
+const { hasStoredFile } = require('../utils/storedFile');
+
 /**
  * Keeps resource categories independent. Explicit request categories can remove
  * a resource from another category, but file metadata never chooses pdfNotes.
@@ -399,9 +402,9 @@ const sanitizeAndIsolateResourceArrays = ({
 
   return {
     videoParts: cleanVideoParts,
-    pdfNotes: cleanPdfNotes,
-    assignments: cleanAssignments,
-    attachments: cleanAttachments,
+    pdfNotes: cleanPdfNotes.filter(hasStoredFile),
+    assignments: cleanAssignments.filter(hasStoredFile),
+    attachments: cleanAttachments.filter(hasStoredFile),
   };
 };
 
@@ -680,9 +683,9 @@ const result = {
 
   const isolated = {
     videoParts: cleanVideoList,
-    pdfNotes: rawPdfNotes || [],
-    assignments: rawAssignments || [],
-    attachments: rawAttachments || [],
+    pdfNotes: (rawPdfNotes || []).filter(hasStoredFile),
+    assignments: (rawAssignments || []).filter(hasStoredFile),
+    attachments: (rawAttachments || []).filter(hasStoredFile),
   };
 
   const primaryDoc = (isolated.pdfNotes && isolated.pdfNotes.length > 0 ? isolated.pdfNotes[0] : null) || (isolated.attachments && isolated.attachments.length > 0 ? isolated.attachments[0] : null) || (isolated.assignments && isolated.assignments.length > 0 ? isolated.assignments[0] : null);
@@ -1170,6 +1173,18 @@ exports.createCourse = async (req, res) => {
     memoryCache.del('courses_list_');
     const serialized = await serializeCourse(newCourse, req);
 
+    void logAdminEvent(req, {
+      actionType: 'course_created',
+      category: 'course',
+      title: 'Course created',
+      description: `Created course "${newCourse.courseTitle}" (${newCourse.status})`,
+      metadata: {
+        courseId: newCourse.courseId || String(newCourse._id),
+        courseName: newCourse.courseTitle,
+        status: newCourse.status,
+      },
+    });
+
     return res.status(201).json({
       success: true,
       message: 'Course created successfully',
@@ -1292,6 +1307,17 @@ exports.updateCourse = async (req, res) => {
 
     const serialized = await serializeCourse(updatedCourse, req);
 
+    void logAdminEvent(req, {
+      actionType: 'course_updated',
+      category: 'course',
+      title: 'Course updated',
+      description: `Updated course "${updatedCourse.courseTitle}" (${updatedCourse.status || 'Published'})`,
+      metadata: {
+        courseId: updatedCourse.courseId || String(updatedCourse._id),
+        courseName: updatedCourse.courseTitle,
+      },
+    });
+
     return res.status(200).json({
       success: true,
       message: 'Course updated successfully',
@@ -1325,6 +1351,17 @@ exports.deleteCourse = async (req, res) => {
     if (bannerUrl) {
       deleteCloudinaryByUrl(bannerUrl).catch(err => console.error('Failed to delete course banner on delete:', err));
     }
+
+    void logAdminEvent(req, {
+      actionType: 'course_deleted',
+      category: 'course',
+      title: 'Course deleted',
+      description: `Deleted course "${deletedCourse.courseTitle || id}"`,
+      metadata: {
+        courseId: deletedCourse.courseId || String(deletedCourse._id),
+        courseName: deletedCourse.courseTitle || '',
+      },
+    });
 
     return res.status(200).json({ success: true, message: 'Course deleted successfully' });
   } catch (error) {
@@ -2079,6 +2116,19 @@ exports.addLesson = async (req, res) => {
       videoItems: finalVideoParts.length,
       pdfItems: finalPdfNotes.length,
     });
+    void logAdminEvent(req, {
+      actionType: 'lesson_created',
+      category: 'course',
+      title: 'Lesson added',
+      description: `Added lesson "${saved.lessonTitle}" in ${course.courseTitle || course.courseId}`,
+      metadata: {
+        courseId: course.courseId || String(course._id),
+        courseName: course.courseTitle || '',
+        moduleId: String(moduleItem._id),
+        lessonId: String(saved._id),
+        lessonTitle: saved.lessonTitle || '',
+      },
+    });
     return res.status(201).json({
       success: true,
       message: 'Lesson added successfully',
@@ -2591,6 +2641,19 @@ exports.updateLesson = async (req, res) => {
     await course.save();
 
     const serializedLesson = await serializeLesson(targetLesson, req);
+    void logAdminEvent(req, {
+      actionType: 'lesson_updated',
+      category: 'course',
+      title: 'Lesson updated',
+      description: `Updated lesson "${targetLesson.lessonTitle}" in ${course.courseTitle || course.courseId}`,
+      metadata: {
+        courseId: course.courseId || String(course._id),
+        courseName: course.courseTitle || '',
+        moduleId: String(moduleId),
+        lessonId: String(targetLesson._id),
+        lessonTitle: targetLesson.lessonTitle || '',
+      },
+    });
     return res.status(200).json({
       success: true,
       message: 'Lesson updated successfully',
@@ -2709,6 +2772,20 @@ exports.deleteLesson = async (req, res) => {
     );
 
     const serializedCourse = await serializeCourse(updatedCourse, req);
+
+    void logAdminEvent(req, {
+      actionType: 'lesson_deleted',
+      category: 'course',
+      title: 'Lesson deleted',
+      description: `Deleted lesson "${targetLesson.lessonTitle || lessonId}" from ${course.courseTitle || course.courseId}`,
+      metadata: {
+        courseId: course.courseId || String(course._id),
+        courseName: course.courseTitle || '',
+        moduleId: String(moduleId),
+        lessonId: String(lessonId),
+        lessonTitle: targetLesson.lessonTitle || '',
+      },
+    });
 
     return res.status(200).json({ 
       success: true, 
@@ -2839,3 +2916,6 @@ exports.serializeLesson = serializeLesson;
 exports.serializeCourse = serializeCourse;
 exports.serializeModule = serializeModule;
 
+
+// Exposed for tests.
+exports.hasStoredFile = hasStoredFile;

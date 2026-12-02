@@ -10,6 +10,7 @@ const {
   rejectStudent,
 } = require('../controllers/adminStudentController');
 const { getDashboardStats, getRecentActivities } = require('../controllers/adminDashboardController');
+const { getAdminHistory } = require('../controllers/adminHistoryController');
 const { getAdminExamResults } = require('../controllers/examController');
 const { updateUserRole, resetPassword } = require('../controllers/authController');
 const { adminLogin, registerAdmin } = require('../controllers/adminAuthController');
@@ -31,6 +32,7 @@ router.use(adminAuthMiddleware);
 // ── Admin Dashboard Statistics & Activities ─────────────────────────────────
 router.get('/dashboard-stats', getDashboardStats);
 router.get('/activities', getRecentActivities);
+router.get('/history', getAdminHistory);
 
 // ── Student list & details ──────────────────────────────────────────────────
 router.get('/students', getAdminStudents);

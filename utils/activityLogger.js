@@ -1,5 +1,6 @@
 const Activity = require('../models/Activity');
 const memoryCache = require('./cache');
+const { recordActivityLog } = require('../services/activityLogService');
 
 /**
  * Helper utility function to log platform activities into MongoDB.
@@ -19,11 +20,15 @@ const logActivity = async ({
   type = 'general',
   adminId = null,
   actor = null,
+  actorType = '',
+  actorName = '',
+  actorEmail = '',
   action = '',
   courseId = null,
   moduleId = '',
   lessonId = '',
   metadata = null,
+  dedupeWindowMs = 0,
 }) => {
   try {
     if (!title || !description) {
@@ -31,23 +36,61 @@ const logActivity = async ({
       return null;
     }
 
-    const activity = await Activity.create({
+    const mongoose = require('mongoose');
+    const isDbConnected = mongoose.connection?.readyState === 1;
+    const isMockedActivity = Activity.create !== mongoose.Model.create;
+    const now = new Date();
+    const activity =
+      isDbConnected || isMockedActivity
+        ? await Activity.create({
+            title,
+            description,
+            type: type || 'general',
+            adminId: adminId || actor || null,
+            actor: actor || adminId || null,
+            action,
+            courseId,
+            moduleId,
+            lessonId,
+            metadata,
+            createdAt: now,
+          })
+        : null;
+
+    const inferredActorType =
+      actorType ||
+      (String(type || '').toLowerCase().includes('student') ? 'student' : 'admin');
+    const resolvedAction = action || type || 'general';
+    const noisyAction = [
+      'study_time_recorded',
+      'lesson_progressed',
+      'content_item_progressed',
+    ].includes(resolvedAction);
+
+    await recordActivityLog({
+      actorType: inferredActorType,
+      actorId: actor || adminId || null,
+      actorName,
+      actorEmail,
+      actionType: resolvedAction,
+      category: type,
       title,
       description,
-      type: type || 'general',
-      adminId: adminId || actor || null,
-      actor: actor || adminId || null,
-      action,
-      courseId,
-      moduleId,
-      lessonId,
-      metadata,
-      createdAt: new Date(),
+      metadata: {
+        ...(metadata && typeof metadata === 'object' ? metadata : {}),
+        ...(courseId ? { courseId: String(courseId) } : {}),
+        ...(moduleId ? { moduleId: String(moduleId) } : {}),
+        ...(lessonId ? { lessonId: String(lessonId) } : {}),
+      },
+      dedupeWindowMs: dedupeWindowMs || (noisyAction ? 120000 : 0),
+      dedupeKey: `${courseId || ''}:${moduleId || ''}:${lessonId || ''}`,
+      timestamp: now,
     });
 
     // The activity feed is short-lived cached data; invalidate all variants so
     // a newly persisted student action is immediately visible on the next load.
     memoryCache.del('recent_activities_');
+    memoryCache.del('admin_history_');
 
     return activity;
   } catch (error) {

@@ -30,6 +30,17 @@ exports.createSubscriptionPlan = async (req, res) => {
 
     const savedPlan = await newPlan.save();
 
+    try {
+      const { logAdminEvent } = require('../services/activityLogService');
+      void logAdminEvent(req, {
+        actionType: 'subscription_created',
+        category: 'subscription',
+        title: 'Subscription plan created',
+        description: `Created plan "${savedPlan.title}" (₹${savedPlan.price})`,
+        metadata: { planId: String(savedPlan._id), title: savedPlan.title, price: savedPlan.price },
+      });
+    } catch (_) {}
+
     return res.status(201).json({
       success: true,
       message: 'Subscription plan created successfully',
@@ -134,6 +145,17 @@ exports.updateSubscriptionPlan = async (req, res) => {
       });
     }
 
+    try {
+      const { logAdminEvent } = require('../services/activityLogService');
+      void logAdminEvent(req, {
+        actionType: 'subscription_updated',
+        category: 'subscription',
+        title: 'Subscription plan updated',
+        description: `Updated subscription plan "${updatedPlan.title}"`,
+        metadata: { planId: String(updatedPlan._id), title: updatedPlan.title },
+      });
+    } catch (_) {}
+
     return res.status(200).json({
       success: true,
       message: 'Subscription plan updated successfully',
@@ -165,6 +187,17 @@ exports.deleteSubscriptionPlan = async (req, res) => {
         message: 'Subscription plan not found',
       });
     }
+
+    try {
+      const { logAdminEvent } = require('../services/activityLogService');
+      void logAdminEvent(req, {
+        actionType: 'subscription_deleted',
+        category: 'subscription',
+        title: 'Subscription plan deleted',
+        description: `Deleted subscription plan "${deletedPlan.title || id}"`,
+        metadata: { planId: String(deletedPlan._id), title: deletedPlan.title || '' },
+      });
+    } catch (_) {}
 
     return res.status(200).json({
       success: true,

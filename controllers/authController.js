@@ -670,6 +670,32 @@ const universalLogin = async (req, res) => {
 
     const token = generateToken(user, studentDocForResponse);
     const refreshToken = generateRefreshToken(user);
+    const resolvedUser = await buildUserResponse(user, studentDocForResponse, { isLogin: true });
+
+    const { logStudentEvent, logAdminEvent } = require('../services/activityLogService');
+    if (userRole === 'admin' || userRole === 'superadmin') {
+      void logAdminEvent(req, {
+        actorId: resolvedUser.id || user._id.toString(),
+        actorName: resolvedUser.name || user.name || cleanEmail,
+        actorEmail: cleanEmail,
+        actionType: 'admin_login',
+        category: 'auth',
+        title: 'Admin logged in',
+        description: `${resolvedUser.name || cleanEmail} logged into Admin Portal`,
+        metadata: { role: userRole, route: '/api/auth/login' },
+      });
+    } else {
+      void logStudentEvent(req, {
+        actorId: (studentDocForResponse && studentDocForResponse._id ? studentDocForResponse._id.toString() : null) || user._id.toString(),
+        actorName: (studentDocForResponse && studentDocForResponse.name) || resolvedUser.name || user.name || cleanEmail,
+        actorEmail: cleanEmail,
+        actionType: 'login',
+        category: 'login',
+        title: 'Student logged in',
+        description: `${(studentDocForResponse && studentDocForResponse.name) || resolvedUser.name || cleanEmail} logged into Student Portal`,
+        metadata: { role: userRole, route: '/api/auth/login' },
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -679,7 +705,7 @@ const universalLogin = async (req, res) => {
       refreshToken,
       expiresIn: process.env.JWT_EXPIRES_IN || '15m',
       role: userRole,
-      user: await buildUserResponse(user, studentDocForResponse, { isLogin: true }),
+      user: resolvedUser,
     });
   } catch (error) {
     console.error('Universal Login Error:', error);
@@ -775,6 +801,19 @@ const studentLogin = async (req, res) => {
     // 2. Generate standard JWT token with full course identity
     const token = generateToken(user, studentDocFound);
     const refreshToken = generateRefreshToken(user);
+    const resolvedStudentUser = await buildUserResponse(user, studentDocFound, { isLogin: true });
+
+    const { logStudentEvent } = require('../services/activityLogService');
+    void logStudentEvent(req, {
+      actorId: actualStudentId,
+      actorName: (studentDocFound && studentDocFound.name) || resolvedStudentUser.name || user.name || cleanEmail,
+      actorEmail: cleanEmail,
+      actionType: 'login',
+      category: 'login',
+      title: 'Student logged in',
+      description: `${(studentDocFound && studentDocFound.name) || resolvedStudentUser.name || cleanEmail} logged into Student Portal`,
+      metadata: { role: 'student', route: '/api/auth/student/login' },
+    });
 
     return res.status(200).json({
       success: true,
@@ -784,7 +823,7 @@ const studentLogin = async (req, res) => {
       refreshToken,
       expiresIn: process.env.JWT_EXPIRES_IN || '15m',
       role: 'student',
-      user: await buildUserResponse(user, studentDocFound, { isLogin: true }),
+      user: resolvedStudentUser,
     });
   } catch (error) {
     console.error('Student Login Error:', error);
@@ -917,6 +956,18 @@ const adminLogin = async (req, res) => {
       { expiresIn: process.env.JWT_EXPIRES_IN || '15m' }
     );
     const refreshToken = generateRefreshToken(userObj);
+
+    const { logAdminEvent } = require('../services/activityLogService');
+    void logAdminEvent(req, {
+      actorId: userObj.id,
+      actorName: userObj.name || userObj.email,
+      actorEmail: userObj.email,
+      actionType: 'admin_login',
+      category: 'auth',
+      title: 'Admin logged in',
+      description: `${userObj.name || userObj.email} logged into Admin Portal`,
+      metadata: { role: userObj.role, route: '/api/auth/admin/login' },
+    });
 
     return res.status(200).json({
       success: true,
@@ -1448,6 +1499,33 @@ const logoutHandler = async (req, res) => {
         const Admin = require('../models/admin.model');
         await Admin.findByIdAndUpdate(userId, { $inc: { tokenVersion: 1 } });
       } catch (e) {}
+
+      const { logStudentEvent, logAdminEvent } = require('../services/activityLogService');
+      const userRole = String(req.user?.role || 'student').toLowerCase().trim();
+      const actorName = req.user?.name || req.user?.email || (userRole === 'admin' ? 'Admin' : 'Student');
+      if (userRole === 'admin' || userRole === 'superadmin') {
+        void logAdminEvent(req, {
+          actorId: String(userId),
+          actorName,
+          actorEmail: req.user?.email || '',
+          actionType: 'logout',
+          category: 'auth',
+          title: 'Admin logged out',
+          description: `${actorName} logged out of Admin Portal`,
+          metadata: { role: userRole },
+        });
+      } else {
+        void logStudentEvent(req, {
+          actorId: String(req.user?.studentId || userId),
+          actorName,
+          actorEmail: req.user?.email || '',
+          actionType: 'logout',
+          category: 'login',
+          title: 'Student logged out',
+          description: `${actorName} logged out of Student Portal`,
+          metadata: { role: 'student' },
+        });
+      }
     }
     return res.status(200).json({
       success: true,

@@ -296,6 +296,17 @@ exports.createFaculty = async (req, res) => {
     await faculty.save();
     memoryCache.del('faculty_');
 
+    try {
+      const { logAdminEvent } = require('../services/activityLogService');
+      void logAdminEvent(req, {
+        actionType: 'faculty_created',
+        category: 'faculty',
+        title: 'Faculty member added',
+        description: `Added faculty member "${faculty.fullName || faculty.name || faculty.email}"`,
+        metadata: { facultyId: String(faculty._id) },
+      });
+    } catch (_) {}
+
     return res.status(201).json({
       success: true,
       message: 'Faculty member created successfully',
@@ -347,6 +358,17 @@ exports.updateFaculty = async (req, res) => {
     }
 
     memoryCache.del('faculty_');
+
+    try {
+      const { logAdminEvent } = require('../services/activityLogService');
+      void logAdminEvent(req, {
+        actionType: 'faculty_updated',
+        category: 'faculty',
+        title: 'Faculty member updated',
+        description: `Updated faculty member "${updatedFaculty.fullName || updatedFaculty.name || id}"`,
+        metadata: { facultyId: String(updatedFaculty._id) },
+      });
+    } catch (_) {}
 
     return res.status(200).json({
       success: true,
@@ -402,6 +424,17 @@ exports.deleteFaculty = async (req, res) => {
     }
 
     memoryCache.del('faculty_');
+
+    try {
+      const { logAdminEvent } = require('../services/activityLogService');
+      void logAdminEvent(req, {
+        actionType: 'faculty_deleted',
+        category: 'faculty',
+        title: 'Faculty member deleted',
+        description: `Deleted faculty member "${deletedFaculty.fullName || deletedFaculty.name || id}"`,
+        metadata: { facultyId: String(deletedFaculty._id) },
+      });
+    } catch (_) {}
 
     return res.status(200).json({
       success: true,

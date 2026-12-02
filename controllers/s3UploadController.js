@@ -574,7 +574,35 @@ const getMediaAccessUrl = async (req, res) => {
       const cleanStudentKey = getS3KeyFromUrl(rawKey.trim()) || rawKey.trim();
       const access = await resolveStudentLessonVideoAccess({ user: req.user, courseId, s3Key: cleanStudentKey });
       if (access.status !== 200) return fail(res, access.status, access.error);
-      const { key, lesson } = access;
+      const { key, lesson, course: accessCourse, student: accessStudent } = access;
+      try {
+        const { logStudentEvent } = require('../services/activityLogService');
+        const isLiveRecord = /^live_records\//i.test(String(key));
+        const studentName =
+          accessStudent?.name || accessStudent?.fullName || accessStudent?.email || req.user?.name || req.user?.email || 'Student';
+        const courseTitle = accessCourse?.courseTitle || accessCourse?.title || '';
+        const lessonTitle = lesson?.lessonTitle || lesson?.title || (isLiveRecord ? 'Live Class Recording' : 'Lesson Video');
+        void logStudentEvent(req, {
+          actorId: accessStudent?._id ? String(accessStudent._id) : String(req.user?.studentId || req.user?.id || ''),
+          actorName: studentName,
+          actorEmail: accessStudent?.email || req.user?.email || '',
+          actionType: isLiveRecord ? 'live_class_viewed' : 'lesson_viewed',
+          category: isLiveRecord ? 'live_class' : 'lesson_view',
+          title: isLiveRecord ? 'Live recording watched' : 'Lesson viewed',
+          description: courseTitle
+            ? `${studentName} opened ${lessonTitle} in ${courseTitle}`
+            : `${studentName} opened ${lessonTitle}`,
+          dedupeWindowMs: 120000,
+          dedupeKey: `${key}`,
+          metadata: {
+            s3Key: key,
+            courseId: accessCourse?._id ? String(accessCourse._id) : '',
+            courseName: courseTitle,
+            lessonId: lesson?._id ? String(lesson._id) : '',
+            lessonTitle,
+          },
+        });
+      } catch (_) {}
 
       // Prefer the seek-safe _ios.mp4; while it is being made, report that instead
       // of handing out the original (which can freeze on seek or time out).

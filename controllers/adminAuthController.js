@@ -148,6 +148,18 @@ const adminLogin = async (req, res) => {
       { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '30d' }
     );
 
+    const { logAdminEvent } = require('../services/activityLogService');
+    void logAdminEvent(req, {
+      actorId: admin._id.toString(),
+      actorName: admin.name || admin.email,
+      actorEmail: admin.email,
+      actionType: 'admin_login',
+      category: 'auth',
+      title: 'Admin logged in',
+      description: `${admin.name || admin.email} logged into Admin Portal`,
+      metadata: { role: adminRole, route: '/api/admin/auth/login' },
+    });
+
     // 7. Return admin details (excluding password) and JWT token
     return res.status(200).json({
       success: true,
