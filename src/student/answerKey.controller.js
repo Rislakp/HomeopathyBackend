@@ -435,7 +435,8 @@ function renderGenerateWatermarkedAnswerKeyPDF(exam, user = {}, result = null, i
             doc.moveDown(0.15);
           }
 
-          // Optional Image URL & caption
+          // Optional Image URL & caption (with placeholder when image is missing)
+          const qCaption = q.imageCaption || q.questionData?.imageCaption;
           if (q.imageUrl) {
             drawPdfImage(doc, images, q.imageUrl, {
               x: MARGIN + 10,
@@ -443,7 +444,6 @@ function renderGenerateWatermarkedAnswerKeyPDF(exam, user = {}, result = null, i
               bottom: PAGE_HEIGHT - 60,
               topOfPage: MARGIN + 25,
             });
-            const qCaption = q.imageCaption || q.questionData?.imageCaption;
             if (qCaption) {
               doc.fillColor('#4A5568')
                  .fontSize(8.5)
@@ -451,6 +451,12 @@ function renderGenerateWatermarkedAnswerKeyPDF(exam, user = {}, result = null, i
                  .text(`Caption: ${qCaption}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
               doc.moveDown(0.2);
             }
+          } else if (qCaption || q.questionType === 'image_based') {
+            doc.fillColor('#718096')
+               .fontSize(8.5)
+               .font('Helvetica-Oblique')
+               .text(`[Image unavailable${qCaption ? ` — ${qCaption}` : ''}]`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+            doc.moveDown(0.2);
           }
 
           // Clinical / question attachments
@@ -493,40 +499,41 @@ function renderGenerateWatermarkedAnswerKeyPDF(exam, user = {}, result = null, i
             if ((optionText !== undefined && optionText !== null && String(optionText).trim() !== '') || optImgUrl) {
               const isCorrectOption = (key === correctKey);
               const isSelectedOption = (studentOption === key);
+              const optDisplayLabel = (q.optionLabels && q.optionLabels[key]) ? q.optionLabels[key] : key;
 
               if (hasResult) {
                 if (isCorrectOption && isSelectedOption) {
                   doc.fillColor('#22543D')
                      .fontSize(9.5)
                      .font('Helvetica-Bold')
-                     .text(`   [✓] Option ${key}: ${optionText || ''}   (CORRECT - YOUR ANSWER)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+                     .text(`   [✓] Option ${optDisplayLabel}: ${optionText || ''}   (CORRECT - YOUR ANSWER)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
                 } else if (isCorrectOption) {
                   doc.fillColor('#22543D')
                      .fontSize(9.5)
                      .font('Helvetica-Bold')
-                     .text(`   [✓] Option ${key}: ${optionText || ''}   (CORRECT ANSWER)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+                     .text(`   [✓] Option ${optDisplayLabel}: ${optionText || ''}   (CORRECT ANSWER)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
                 } else if (isSelectedOption) {
                   doc.fillColor('#C53030')
                      .fontSize(9.5)
                      .font('Helvetica-Bold')
-                     .text(`   [✗] Option ${key}: ${optionText || ''}   (YOUR ANSWER - INCORRECT)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+                     .text(`   [✗] Option ${optDisplayLabel}: ${optionText || ''}   (YOUR ANSWER - INCORRECT)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
                 } else {
                   doc.fillColor('#4A5568')
                      .fontSize(9.5)
                      .font('Helvetica')
-                     .text(`   [  ] Option ${key}: ${optionText || ''}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+                     .text(`   [  ] Option ${optDisplayLabel}: ${optionText || ''}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
                 }
               } else {
                 if (isCorrectOption) {
                   doc.fillColor('#22543D')
                      .fontSize(9.5)
                      .font('Helvetica-Bold')
-                     .text(`   [✓] Option ${key}: ${optionText || ''}   (CORRECT ANSWER)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+                     .text(`   [✓] Option ${optDisplayLabel}: ${optionText || ''}   (CORRECT ANSWER)`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
                 } else {
                   doc.fillColor('#4A5568')
                      .fontSize(9.5)
                      .font('Helvetica')
-                     .text(`   [  ] Option ${key}: ${optionText || ''}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+                     .text(`   [  ] Option ${optDisplayLabel}: ${optionText || ''}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
                 }
               }
               if (optImgUrl) {

@@ -1140,14 +1140,49 @@ function haveSubstantiveFieldsChanged(existing, incoming) {
   return JSON.stringify(norm(existing)) !== JSON.stringify(norm(incoming));
 }
 
-function enforceCreateExtractionApproval(questions) {
+function isCleanAutoApprovableQuestion(q) {
+  if (!q || typeof q !== 'object') return false;
+  if (q.needsReview === true) return false;
+  if (Array.isArray(q.reviewReasons) && q.reviewReasons.length > 0) return false;
+  if (Array.isArray(q.uncertainFields) && q.uncertainFields.length > 0) return false;
+  const opts = q.options && typeof q.options === 'object' ? q.options : null;
+  if (!opts || !['A', 'B', 'C', 'D'].every((k) => typeof opts[k] === 'string' && opts[k].trim().length > 0)) {
+    return false;
+  }
+  const ans = typeof q.correctOption === 'string' ? q.correctOption.trim().toUpperCase() : '';
+  if (!['A', 'B', 'C', 'D'].includes(ans)) return false;
+  const qType = normalizeQuestionType(q.questionType) || 'standard_mcq';
+  if (qType === 'image_based') {
+    const hasImg = Boolean(q.imageUrl && String(q.imageUrl).trim()) ||
+      (Array.isArray(q.questionData?.attachments) && q.questionData.attachments.some((a) => Boolean(typeof a === 'string' ? a : a?.url)));
+    if (!hasImg) return false;
+  }
+  return true;
+}
+
+function enforceCreateExtractionApproval(questions, reviewerId = null) {
   if (!Array.isArray(questions)) return questions;
+  const now = new Date();
+  const actor = reviewerId ? String(reviewerId) : 'system:auto-approved';
   return questions.map((q) => {
     if (!q || typeof q !== 'object' || !isExtractionTrackedQuestion(q)) return q;
+    if (isCleanAutoApprovableQuestion(q)) {
+      return {
+        ...q,
+        isExtracted: true,
+        approved: true,
+        needsReview: false,
+        reviewReasons: [],
+        uncertainFields: [],
+        reviewedBy: actor,
+        reviewedAt: now,
+      };
+    }
     return {
       ...q,
       isExtracted: true,
       approved: false,
+      needsReview: true,
       reviewedBy: undefined,
       reviewedAt: undefined,
     };
@@ -1324,7 +1359,7 @@ async function createExtractionProvenanceSession({ questions, user, fileName = '
     return {
       ...q,
       isExtracted: true,
-      approved: false,
+      approved: isCleanAutoApprovableQuestion(q),
       extractionSessionId,
       extractedQuestionId,
     };

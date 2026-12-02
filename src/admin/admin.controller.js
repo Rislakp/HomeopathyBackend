@@ -303,7 +303,7 @@ async function createGrandMockExam(req, res) {
       });
     }
 
-    const sanitizedQuestions = enforceCreateExtractionApproval(questionValidation.questions);
+    const sanitizedQuestions = enforceCreateExtractionApproval(questionValidation.questions, req.user?._id);
     const publishCheck = validateExamPublishReadiness(sanitizedQuestions, finalStatus);
     if (!publishCheck.valid) {
       return res.status(400).json({
