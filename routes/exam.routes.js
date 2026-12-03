@@ -3,6 +3,7 @@ const multer = require('multer');
 const router = express.Router();
 const {
   extractMCQs,
+  getExtractionJobStatus,
   createGrandMockExam,
   getAllGrandMocks,
   getAdminExamResults,
@@ -56,6 +57,7 @@ const handleExtractUpload = (req, res, next) => {
 };
 
 router.post('/api/exams/extract-mcqs', requireAdmin, handleExtractUpload, extractMCQs);
+router.get('/api/exams/extract-jobs/:jobId', requireAdmin, getExtractionJobStatus);
 
 // Admin Route: Save verified exam document
 router.post('/api/exams/grand-mock', requireAdmin, createGrandMockExam);

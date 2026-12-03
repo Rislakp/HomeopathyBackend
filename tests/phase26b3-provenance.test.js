@@ -251,8 +251,33 @@ test('Phase 2.6B.3: Trusted extraction provenance, anti-stripping, server-side r
   assert.equal(manualRes.statusCode, 201);
 });
 
-test('Phase D: extractMCQs accepts text/plain MIME and rejects title-only / zero-valid-question payloads with 422', async () => {
+test('Phase D: extractMCQs accepts text/plain MIME and rejects title-only / zero-valid-question payloads with 422', async (t) => {
+  const ExtractionLock = require('../models/ExtractionLock');
+  const origFindAndUpdate = ExtractionLock.findOneAndUpdate;
+  const origUpdateOne = ExtractionLock.updateOne;
+  let lockDoc = null;
+  ExtractionLock.findOneAndUpdate = async (filter, update) => {
+    const now = new Date();
+    if (lockDoc && lockDoc.holderId && lockDoc.leaseExpiresAt > now) {
+      const err = new Error('E11000');
+      err.code = 11000;
+      throw err;
+    }
+    lockDoc = { ...update.$set };
+    return { ...lockDoc };
+  };
+  ExtractionLock.updateOne = async (filter, update) => {
+    if (!lockDoc || lockDoc.holderId !== filter.holderId) return { matchedCount: 0, modifiedCount: 0 };
+    Object.assign(lockDoc, update.$set);
+    return { matchedCount: 1, modifiedCount: 1 };
+  };
+  t.after(() => {
+    ExtractionLock.findOneAndUpdate = origFindAndUpdate;
+    ExtractionLock.updateOne = origUpdateOne;
+  });
+
   const txtRes = makeRes();
+  txtRes.set = () => txtRes;
   await examController.extractMCQs({
     user: { id: 'admin-1', role: 'admin' },
     file: {
@@ -272,6 +297,7 @@ test('Phase D: extractMCQs accepts text/plain MIME and rejects title-only / zero
   assert.equal(txtRes.body.questions.length, 1);
 
   const emptyTitleRes = makeRes();
+  emptyTitleRes.set = () => emptyTitleRes;
   await examController.extractMCQs({
     user: { id: 'admin-1', role: 'admin' },
     file: {

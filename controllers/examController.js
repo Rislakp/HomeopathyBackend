@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const crypto = require('node:crypto');
 const { resolveProfileImageUrl, normalizeS3Reference } = require('../utils/s3MediaSigner');
 const { logAdminEvent } = require('../services/activityLogService');
 const { signQuestion, signExamQuestions } = require('../utils/signQuestionImages');
@@ -18,6 +19,13 @@ const {
   bindExtractionSessionsToExam,
 } = require('../utils/examQuestionFormats');
 const ExtractionSession = require('../models/ExtractionSession');
+const ExtractionJob = require('../models/ExtractionJob');
+const ExtractionLock = require('../models/ExtractionLock');
+const {
+  acquireClusterExtractionLock,
+  releaseClusterExtractionLock,
+  startLockHeartbeat,
+} = require('../utils/extractionLock');
 const pdfParse = require('pdf-parse');
 const Tesseract = require('tesseract.js');
 const xlsx = require('xlsx');
@@ -292,10 +300,38 @@ function validateAndSanitizeQuestions(questions) {
   return { valid: true, questions: sanitizedQuestions };
 }
 
-// Concurrency control for expensive extractMCQs operations
-let activeExtractionCount = 0;
-const MAX_CONCURRENT_EXTRACTIONS = 1;
+// Concurrency control for expensive extractMCQs operations (token-owned lock with stale recovery)
+const MAX_EXTRACTION_LOCK_MS = Number(process.env.MAX_EXTRACTION_LOCK_MS) || 3 * 60 * 1000;
+let activeExtractionLock = null; // { holderId, ownerId, startedAt }
 const recentExtractions = new Map(); // key -> timestamp
+
+function acquireExtractionLock(ownerId, maxLockMs = MAX_EXTRACTION_LOCK_MS) {
+  const now = Date.now();
+  if (activeExtractionLock) {
+    const ageMs = now - activeExtractionLock.startedAt;
+    if (ageMs < maxLockMs) {
+      const remainingSec = Math.max(5, Math.ceil((maxLockMs - ageMs) / 1000));
+      return { acquired: false, retryAfterSeconds: Math.min(30, remainingSec), holderId: null };
+    }
+    console.warn(`[extractMCQs] Recovering stale extraction lock held by ${activeExtractionLock.holderId} (age=${ageMs}ms)`);
+  }
+  const holderId = crypto.randomUUID();
+  activeExtractionLock = { holderId, ownerId: String(ownerId || ''), startedAt: now };
+  return { acquired: true, holderId, retryAfterSeconds: 0 };
+}
+
+function releaseExtractionLock(holderId) {
+  if (!holderId || !activeExtractionLock) return false;
+  if (activeExtractionLock.holderId !== holderId) return false;
+  const durationMs = Date.now() - activeExtractionLock.startedAt;
+  console.log(`[extractMCQs] Releasing extraction lock ${holderId} (duration=${durationMs}ms)`);
+  activeExtractionLock = null;
+  return true;
+}
+
+function getExtractionLockState() {
+  return activeExtractionLock ? { ...activeExtractionLock } : null;
+}
 
 /**
  * POST /api/exams/extract-mcqs
@@ -307,22 +343,36 @@ async function extractMCQs(req, res) {
     return res.status(400).json({ success: false, message: "No file uploaded." });
   }
 
-  // 1. Guard against concurrent expensive extractions that could exhaust memory
-  if (activeExtractionCount >= MAX_CONCURRENT_EXTRACTIONS) {
-    return res.status(429).json({
+  const requesterId = String(req.user?._id || req.user?.id || req.ip || '');
+
+  // 1. Acquire cluster-wide MongoDB atomic lease
+  const lockRes = await acquireClusterExtractionLock({
+    ownerId: requesterId,
+    ExtractionLock,
+  });
+  if (!lockRes.acquired) {
+    res.set('Retry-After', String(lockRes.retryAfterSeconds || 10));
+    return res.status(lockRes.statusCode || 429).json({
       success: false,
-      message: "An MCQ extraction is already processing. Please wait a few seconds and try again."
+      message: lockRes.error || "An MCQ extraction is already processing. Please wait a few seconds and try again.",
+      retryAfterSeconds: lockRes.retryAfterSeconds || 10,
     });
   }
+  const lockHolderId = lockRes.holderId;
+  const heartbeat = startLockHeartbeat({ holderId: lockHolderId, ExtractionLock });
 
   // 2. Guard against rapid duplicate submissions (within 10s window)
-  const extractionKey = `${req.user?._id || req.ip}_${file.size}_${file.originalname}`;
+  const extractionKey = `${requesterId}_${file.size}_${file.originalname}`;
   const now = Date.now();
   const lastRun = recentExtractions.get(extractionKey);
   if (lastRun && (now - lastRun) < 10000) {
+    heartbeat.stop();
+    await releaseClusterExtractionLock({ holderId: lockHolderId, ExtractionLock });
+    res.set('Retry-After', '10');
     return res.status(429).json({
       success: false,
-      message: "Duplicate extraction detected. Please wait a moment before re-uploading the same file."
+      message: "Duplicate extraction detected. Please wait a moment before re-uploading the same file.",
+      retryAfterSeconds: 10,
     });
   }
   recentExtractions.set(extractionKey, now);
@@ -333,7 +383,9 @@ async function extractMCQs(req, res) {
     }
   }
 
-  activeExtractionCount++;
+  let handedOffToAsync = false;
+  const startTime = Date.now();
+  console.log(`[extractMCQs] Started lock=${lockHolderId} file=${file.originalname} size=${file.size} user=${requesterId}`);
   try {
     const { extractQuestionsFromPaper } = require('../utils/questionPaperExtractor');
     const fileName = (file.originalname || '').toLowerCase();
@@ -348,29 +400,107 @@ async function extractMCQs(req, res) {
       : file;
 
     const useAi = req.body?.useAi !== 'false' && req.query?.useAi !== 'false';
-    const result = await extractQuestionsFromPaper(effectiveFile, { useAi });
-    const validExtracted = (result.questions || []).filter((q) => {
-      const text = (q?.questionText || '').trim();
-      const opts = q?.options && typeof q.options === 'object' ? Object.values(q.options) : [];
-      const nonEmptyOpts = opts.filter((v) => typeof v === 'string' && v.trim().length > 0);
-      return text.length > 0 && nonEmptyOpts.length >= 2;
-    });
+    const forceAsync = req.query?.async === 'true' || req.body?.async === 'true';
+    const ASYNC_EXTRACTION_THRESHOLD_BYTES = 2 * 1024 * 1024;
+    const shouldRunAsync = forceAsync || (Number(file.size || file.buffer?.length || 0) > ASYNC_EXTRACTION_THRESHOLD_BYTES);
 
-    if (validExtracted.length === 0) {
-      return res.status(422).json({
-        success: false,
-        message: 'No valid MCQs could be extracted from the uploaded file. Please ensure the file contains readable questions and options.',
-        extractionSummary: result.extractionSummary,
-        warnings: result.warnings,
+    const runExtractionAndProvenance = async () => {
+      const result = await extractQuestionsFromPaper(effectiveFile, { useAi });
+      const validExtracted = (result.questions || []).filter((q) => {
+        const text = (q?.questionText || '').trim();
+        const opts = q?.options && typeof q.options === 'object' ? Object.values(q.options) : [];
+        const nonEmptyOpts = opts.filter((v) => typeof v === 'string' && v.trim().length > 0);
+        return text.length > 0 && nonEmptyOpts.length >= 2;
       });
+      if (validExtracted.length === 0) {
+        const err = new Error('No valid MCQs could be extracted from the uploaded file. Please ensure the file contains readable questions and options.');
+        err.statusCode = 422;
+        err.extractionSummary = result.extractionSummary;
+        err.warnings = result.warnings;
+        throw err;
+      }
+      if (heartbeat.isLeaseLost()) {
+        const err = new Error('Extraction aborted because the cluster lock lease was lost.');
+        err.statusCode = 409;
+        throw err;
+      }
+      const provenance = await createExtractionProvenanceSession({
+        questions: validExtracted,
+        user: req.user,
+        fileName: effectiveFile.originalname,
+        ExtractionSession,
+      });
+      return { provenance, result };
+    };
+
+    if (shouldRunAsync && ExtractionJob && typeof ExtractionJob.create === 'function') {
+      const jobId = crypto.randomUUID();
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      await ExtractionJob.create({
+        jobId,
+        createdBy: String(req.user?._id || req.user?.id || ''),
+        fileName: effectiveFile.originalname || '',
+        fileSize: Number(file.size || file.buffer?.length || 0),
+        mimeType: mime || '',
+        status: 'queued',
+        progress: { stage: 'queued', percent: 5, message: 'Queued for background extraction' },
+        expiresAt,
+      });
+
+      handedOffToAsync = true;
+      setImmediate(async () => {
+        try {
+          await ExtractionJob.updateOne(
+            { jobId },
+            { $set: { status: 'processing', progress: { stage: 'extracting', percent: 25, message: 'Extracting questions and structured content...' } } }
+          ).catch(() => { });
+          const { provenance, result } = await runExtractionAndProvenance();
+          await ExtractionJob.updateOne(
+            { jobId },
+            {
+              $set: {
+                status: 'completed',
+                progress: { stage: 'completed', percent: 100, message: `Successfully extracted ${provenance.questions.length} MCQs.` },
+                extractionSessionId: provenance.extractionSessionId,
+                questions: provenance.questions,
+                extractionSummary: result.extractionSummary,
+                warnings: result.warnings || [],
+                error: null,
+              },
+            }
+          );
+        } catch (err) {
+          console.error(`Async Extraction Job Error (${jobId}):`, err);
+          await ExtractionJob.updateOne(
+            { jobId },
+            {
+              $set: {
+                status: 'failed',
+                progress: { stage: 'failed', percent: 100, message: err.message || 'Extraction failed.' },
+                error: err.message || 'Failed to extract questions from file.',
+                extractionSummary: err.extractionSummary || null,
+                warnings: err.warnings || [],
+              },
+            }
+          ).catch(() => { });
+        } finally {
+          heartbeat.stop();
+          await releaseClusterExtractionLock({ holderId: lockHolderId, ExtractionLock });
+        }
+      });
+
+      if (handedOffToAsync) {
+        return res.status(202).json({
+          success: true,
+          async: true,
+          jobId,
+          status: 'queued',
+          message: 'Document queued for background extraction.',
+        });
+      }
     }
 
-    const provenance = await createExtractionProvenanceSession({
-      questions: validExtracted,
-      user: req.user,
-      fileName: effectiveFile.originalname,
-      ExtractionSession,
-    });
+    const { provenance, result } = await runExtractionAndProvenance();
 
     return res.status(200).json({
       success: true,
@@ -381,6 +511,14 @@ async function extractMCQs(req, res) {
       warnings: result.warnings,
     });
   } catch (error) {
+    if (error.statusCode === 422) {
+      return res.status(422).json({
+        success: false,
+        message: error.message,
+        extractionSummary: error.extractionSummary,
+        warnings: error.warnings,
+      });
+    }
     console.error("Extraction Error:", error);
     return res.status(500).json({
       success: false,
@@ -388,7 +526,41 @@ async function extractMCQs(req, res) {
       error: error.message
     });
   } finally {
-    activeExtractionCount--;
+    if (!handedOffToAsync) {
+      heartbeat.stop();
+      await releaseClusterExtractionLock({ holderId: lockHolderId, ExtractionLock });
+    }
+  }
+}
+
+async function getExtractionJobStatus(req, res) {
+  try {
+    const jobId = String(req.params?.jobId || '').trim();
+    if (!jobId) {
+      return res.status(400).json({ success: false, message: 'jobId is required.' });
+    }
+    const job = await ExtractionJob.findOne({ jobId }).lean();
+    if (!job || (job.expiresAt && new Date(job.expiresAt) <= new Date())) {
+      return res.status(404).json({ success: false, message: 'Extraction job not found or expired.' });
+    }
+    const requesterId = String(req.user?._id || req.user?.id || '');
+    if (!requesterId || String(job.createdBy) !== requesterId) {
+      return res.status(403).json({ success: false, message: 'Access denied to this extraction job.' });
+    }
+    return res.status(200).json({
+      success: true,
+      jobId: job.jobId,
+      status: job.status,
+      progress: job.progress,
+      extractionSessionId: job.extractionSessionId || null,
+      questions: job.questions || [],
+      extractionSummary: job.extractionSummary || null,
+      warnings: job.warnings || [],
+      error: job.error || null,
+    });
+  } catch (error) {
+    console.error('Error fetching extraction job status:', error);
+    return res.status(500).json({ success: false, message: 'Failed to retrieve extraction job status.' });
   }
 }
 
@@ -720,7 +892,7 @@ async function createGrandMockExam(req, res) {
       examId: newExam._id,
     });
     if (!bindRes.valid) {
-      await Exam.deleteOne({ _id: newExam._id }).catch(() => {});
+      await Exam.deleteOne({ _id: newExam._id }).catch(() => { });
       return res.status(409).json({
         success: false,
         message: bindRes.error,
@@ -764,20 +936,63 @@ async function createGrandMockExam(req, res) {
  * and /api/exams/grand-mock (returns grand mocks only).
  */
 async function getAllGrandMocks(req, res) {
-    try {
-      const filter = {};
-      const reqQuery = req ? (req.query || {}) : {};
-      const queryType = reqQuery.testType || reqQuery.type;
-      const reqUrl = (req?.originalUrl || req?.baseUrl || req?.path || '').toLowerCase();
-      const isGrandMockEndpoint = reqUrl.includes('grand-mock');
+  try {
+    const filter = {};
+    const reqQuery = req ? (req.query || {}) : {};
+    const queryType = reqQuery.testType || reqQuery.type;
+    const reqUrl = (req?.originalUrl || req?.baseUrl || req?.path || '').toLowerCase();
+    const isGrandMockEndpoint = reqUrl.includes('grand-mock');
 
-      const cleanQueryType = queryType ? String(queryType).trim().toLowerCase().replace(/[\s-]+/g, '_') : null;
-      const isExplicitCourseTest = cleanQueryType === 'course_test' || cleanQueryType === 'course';
-      const isExplicitGrandMock = cleanQueryType === 'grand_mock' || cleanQueryType === 'mock';
+    const cleanQueryType = queryType ? String(queryType).trim().toLowerCase().replace(/[\s-]+/g, '_') : null;
+    const isExplicitCourseTest = cleanQueryType === 'course_test' || cleanQueryType === 'course';
+    const isExplicitGrandMock = cleanQueryType === 'grand_mock' || cleanQueryType === 'mock';
 
-      // Verify student account status if caller is an authenticated student
+    // Verify student account status if caller is an authenticated student
+    if (req.user && req.user.role === 'student') {
+      const Student = require('../models/Student');
+      const studentId = req.user.studentId || req.user.id || req.user._id;
+      let student = null;
+      if (studentId && mongoose.Types.ObjectId.isValid(studentId)) {
+        student = await Student.findOne({
+          $or: [
+            { _id: new mongoose.Types.ObjectId(studentId) },
+            { userId: new mongoose.Types.ObjectId(studentId) }
+          ]
+        });
+      }
+      if (!student && req.user.email) {
+        student = await Student.findOne({ email: req.user.email.toLowerCase() });
+      }
+
+      if (!student) {
+        return res.status(403).json({ success: false, message: 'Student profile not found.' });
+      }
+      if (student.accountStatus && !['Approved', 'Active', 'approved', 'active'].includes(student.accountStatus) &&
+        student.status && !['Approved', 'Active', 'approved', 'active'].includes(student.status)) {
+        return res.status(403).json({ success: false, message: 'Account is not active or approved.' });
+      }
+    }
+
+    if (isGrandMockEndpoint || isExplicitGrandMock) {
+      // Specifically Grand Mock query
+      filter.testType = { $ne: 'course_test' };
+      filter.courseId = { $nin: ['unani', 'UNANI', 'Unani'] };
+      filter.$or = [
+        { testType: 'grand_mock' },
+        { testType: { $regex: /^(grand[-_ ]?mock|mock)$/i } },
+        { testType: { $exists: false } },
+        { testType: null },
+        { testType: '' }
+      ];
+    } else if (isExplicitCourseTest) {
+      filter.testType = 'course_test';
+      if (reqQuery.courseId && String(reqQuery.courseId).trim()) {
+        filter.courseId = String(reqQuery.courseId).trim();
+      }
+      // For explicit course tests, apply student course filtering if student
       if (req.user && req.user.role === 'student') {
         const Student = require('../models/Student');
+        const { getStudentEnrolledCourseIds } = require('../utils/courseAccessHelper');
         const studentId = req.user.studentId || req.user.id || req.user._id;
         let student = null;
         if (studentId && mongoose.Types.ObjectId.isValid(studentId)) {
@@ -792,103 +1007,9 @@ async function getAllGrandMocks(req, res) {
           student = await Student.findOne({ email: req.user.email.toLowerCase() });
         }
 
-        if (!student) {
-          return res.status(403).json({ success: false, message: 'Student profile not found.' });
-        }
-        if (student.accountStatus && !['Approved', 'Active', 'approved', 'active'].includes(student.accountStatus) &&
-          student.status && !['Approved', 'Active', 'approved', 'active'].includes(student.status)) {
-          return res.status(403).json({ success: false, message: 'Account is not active or approved.' });
-        }
-      }
-
-      if (isGrandMockEndpoint || isExplicitGrandMock) {
-        // Specifically Grand Mock query
-        filter.testType = { $ne: 'course_test' };
-        filter.courseId = { $nin: ['unani', 'UNANI', 'Unani'] };
-        filter.$or = [
-          { testType: 'grand_mock' },
-          { testType: { $regex: /^(grand[-_ ]?mock|mock)$/i } },
-          { testType: { $exists: false } },
-          { testType: null },
-          { testType: '' }
-        ];
-      } else if (isExplicitCourseTest) {
-        filter.testType = 'course_test';
-        if (reqQuery.courseId && String(reqQuery.courseId).trim()) {
-          filter.courseId = String(reqQuery.courseId).trim();
-        }
-        // For explicit course tests, apply student course filtering if student
-        if (req.user && req.user.role === 'student') {
-          const Student = require('../models/Student');
-          const { getStudentEnrolledCourseIds } = require('../utils/courseAccessHelper');
-          const studentId = req.user.studentId || req.user.id || req.user._id;
-          let student = null;
-          if (studentId && mongoose.Types.ObjectId.isValid(studentId)) {
-            student = await Student.findOne({
-              $or: [
-                { _id: new mongoose.Types.ObjectId(studentId) },
-                { userId: new mongoose.Types.ObjectId(studentId) }
-              ]
-            });
-          }
-          if (!student && req.user.email) {
-            student = await Student.findOne({ email: req.user.email.toLowerCase() });
-          }
-
-          if (student) {
-            // ── Multi-course: collect ALL enrolled course IDs ────────────────────
-            const { rawIds, objectIds } = getStudentEnrolledCourseIds(student);
-            // Also include from JWT claims (in case DB doc is stale)
-            if (Array.isArray(req.user.courseIds)) {
-              req.user.courseIds.forEach(id => { const s = String(id || '').trim(); if (s && !rawIds.includes(s)) rawIds.push(s); });
-            }
-
-            const courseOrFilter = [];
-            if (objectIds.length > 0) courseOrFilter.push({ courseId: { $in: objectIds } });
-            if (rawIds.length > 0) {
-              courseOrFilter.push({ courseId: { $in: rawIds } });
-              const moreObjIds = rawIds.filter(id => mongoose.Types.ObjectId.isValid(id)).map(id => new mongoose.Types.ObjectId(id));
-              if (moreObjIds.length > 0) courseOrFilter.push({ courseId: { $in: moreObjIds } });
-            }
-
-            if (courseOrFilter.length > 0) {
-              if (!filter.courseId) {
-                filter.$or = courseOrFilter;
-              }
-            } else {
-              return res.status(200).json({ success: true, count: 0, data: [] });
-            }
-          }
-        }
-      } else {
-        // General endpoint (e.g. GET /api/exams - Admin test history listing):
-        // Returns ALL tests including course tests and grand mocks!
-        if (reqQuery.courseId && String(reqQuery.courseId).trim()) {
-          filter.courseId = String(reqQuery.courseId).trim();
-        } else {
-          // Defensive exclusion: Normal test history must never return Unani exams
-          filter.courseId = { $nin: ['unani', 'UNANI', 'Unani'] };
-        }
-        if (req.user && req.user.role === 'student') {
-          const Student = require('../models/Student');
-          const { getStudentEnrolledCourseIds } = require('../utils/courseAccessHelper');
-          const studentId = req.user.studentId || req.user.id || req.user._id;
-          let student = null;
-          if (studentId && mongoose.Types.ObjectId.isValid(studentId)) {
-            student = await Student.findOne({
-              $or: [
-                { _id: new mongoose.Types.ObjectId(studentId) },
-                { userId: new mongoose.Types.ObjectId(studentId) }
-              ]
-            });
-          }
-          if (!student && req.user.email) {
-            student = await Student.findOne({ email: req.user.email.toLowerCase() });
-          }
-
-          // ── Multi-course: collect ALL enrolled course IDs ──────────────────────
-          const enrolledSource = student || {};
-          const { rawIds, objectIds } = getStudentEnrolledCourseIds(enrolledSource);
+        if (student) {
+          // ── Multi-course: collect ALL enrolled course IDs ────────────────────
+          const { rawIds, objectIds } = getStudentEnrolledCourseIds(student);
           // Also include from JWT claims (in case DB doc is stale)
           if (Array.isArray(req.user.courseIds)) {
             req.user.courseIds.forEach(id => { const s = String(id || '').trim(); if (s && !rawIds.includes(s)) rawIds.push(s); });
@@ -902,210 +1023,27 @@ async function getAllGrandMocks(req, res) {
             if (moreObjIds.length > 0) courseOrFilter.push({ courseId: { $in: moreObjIds } });
           }
 
-          filter.$or = [
-            ...courseOrFilter.map(c => ({ ...c, testType: 'course_test' })),
-            { testType: 'grand_mock' },
-            { testType: { $regex: /^(grand[-_ ]?mock|mock)$/i } },
-            { testType: { $exists: false } },
-            { testType: null },
-            { testType: '' }
-          ];
-        }
-        // For Admins / Staff: no testType restriction, so all tests are returned!
-      }
-
-      // Support search query on exam title, courseName & moduleName
-      if (reqQuery.search && typeof reqQuery.search === 'string' && reqQuery.search.trim()) {
-        const searchStr = reqQuery.search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const searchRegex = new RegExp(searchStr, 'i');
-        const searchCondition = [
-          { title: searchRegex },
-          { courseName: searchRegex },
-          { moduleName: searchRegex }
-        ];
-        if (filter.$or) {
-          filter.$and = [{ $or: filter.$or }, { $or: searchCondition }];
-          delete filter.$or;
-        } else {
-          filter.$or = searchCondition;
-        }
-      }
-
-      if (req.user && req.user.role === 'student') {
-        applyStudentPublishedFilter(filter);
-      }
-
-      // ── Pagination ──
-      let page, limit, skip;
-      try {
-        ({ page, limit, skip } = parsePaginationParams(reqQuery, { defaultLimit: 20 }));
-      } catch (pErr) {
-        return res.status(pErr.statusCode || 400).json({ success: false, message: pErr.message });
-      }
-
-      // Run count + paginated find concurrently
-      const [total, exams] = await Promise.all([
-        Exam.countDocuments(filter),
-        Exam.find(filter)
-          .select('-questions')
-          .sort({ createdAt: -1 })
-          .skip(skip)
-          .limit(limit)
-          .lean()
-      ]);
-
-      const examIds = exams.map(e => e._id);
-
-      // Run attendance aggregation, attempt map, and batch course resolution concurrently
-      const TestResult = mongoose.models.TestResult || require('../src/common/models/testResult.model');
-      const candidateIds = req.user ? await getStudentCandidateIds(req.user) : [];
-
-      const [attendanceCounts, attemptMap, courseMap] = await Promise.all([
-        TestResult.aggregate([
-          { $match: { examId: { $in: examIds } } },
-          { $group: { _id: { examId: '$examId', studentId: '$studentId' } } },
-          { $group: { _id: '$_id.examId', studentsAttended: { $sum: 1 } } }
-        ]),
-        candidateIds.length > 0
-          ? getStudentExamAttemptMap(candidateIds, examIds)
-          : Promise.resolve(new Map()),
-        batchResolveCourseNames(exams)
-      ]);
-
-      const countMap = {};
-      attendanceCounts.forEach(item => {
-        countMap[item._id.toString()] = item.studentsAttended;
-      });
-
-      const formattedExams = exams.map((exam) => {
-        let courseName = exam.courseName || null;
-        let moduleName = exam.moduleName || null;
-        const rawCourseId = exam.courseId ? (typeof exam.courseId === 'object' && exam.courseId._id ? exam.courseId._id.toString() : exam.courseId.toString()).trim() : '';
-        const courseIdStr = (rawCourseId && rawCourseId !== 'null' && rawCourseId !== 'undefined') ? rawCourseId : null;
-        const rawModuleId = exam.moduleId ? (typeof exam.moduleId === 'object' && exam.moduleId._id ? exam.moduleId._id.toString() : exam.moduleId.toString()).trim() : '';
-        const moduleIdStr = (rawModuleId && rawModuleId !== 'null' && rawModuleId !== 'undefined') ? rawModuleId : null;
-
-        // Resolve from batch map instead of N+1 query
-        if (courseIdStr && (!courseName || !moduleName)) {
-          const foundCourse = courseMap.get(courseIdStr);
-          if (foundCourse) {
-            if (!courseName) courseName = foundCourse.courseTitle || foundCourse.title || foundCourse.name || null;
-            if (moduleIdStr && !moduleName && Array.isArray(foundCourse.modules)) {
-              const modObj = foundCourse.modules.find(
-                (m) => m && ((m._id && m._id.toString() === moduleIdStr) || m.moduleName === moduleIdStr)
-              );
-              if (modObj) moduleName = modObj.moduleName || null;
+          if (courseOrFilter.length > 0) {
+            if (!filter.courseId) {
+              filter.$or = courseOrFilter;
             }
+          } else {
+            return res.status(200).json({ success: true, count: 0, data: [] });
           }
         }
-
-        let normalizedType = exam.testType ? normalizeTestType(exam.testType) : null;
-        if (!normalizedType || normalizedType === 'grand_mock') {
-          if (courseIdStr && (exam.testType === 'course_test' || !exam.testType)) {
-            normalizedType = 'course_test';
-          }
-        }
-        if (!normalizedType) {
-          normalizedType = courseIdStr ? 'course_test' : 'grand_mock';
-        }
-
-        const finalCourseName = courseName || exam.courseName || null;
-        const finalModuleName = moduleName || exam.moduleName || null;
-        const resolvedTotalQuestions = exam.totalQuestions !== undefined && exam.totalQuestions !== null
-          ? exam.totalQuestions
-          : (Array.isArray(exam.questions) ? exam.questions.length : 0);
-
-        const resultsForExam = attemptMap.get(exam._id.toString()) || [];
-        const metrics = computeExamAttemptMetrics(exam, resultsForExam);
-
-        return {
-          ...exam,
-          courseId: courseIdStr,
-          courseName: finalCourseName,
-          moduleId: moduleIdStr,
-          moduleName: finalModuleName,
-          testType: normalizedType,
-          totalQuestions: resolvedTotalQuestions,
-          questionsCount: resolvedTotalQuestions,
-          durationMinutes: exam.durationMinutes ?? 0,
-          marksPerQuestion: exam.marksPerQuestion ?? 1,
-          negativeMark: exam.negativeMark !== undefined && exam.negativeMark !== null
-            ? exam.negativeMark
-            : (exam.negativeMarkPenalty ?? 0),
-          negativeMarkPenalty: exam.negativeMarkPenalty !== undefined && exam.negativeMarkPenalty !== null
-            ? exam.negativeMarkPenalty
-            : (exam.negativeMark ?? 0),
-          status: normalizeExamStatus(exam.status),
-          attemptStatus: metrics.attemptStatus,
-          hasAttempted: metrics.hasAttempted,
-          isCompleted: metrics.isCompleted,
-          previousScore: metrics.previousScore,
-          score: metrics.score,
-          lastAttemptedAt: metrics.lastAttemptedAt,
-          submittedAt: metrics.submittedAt,
-          resultId: metrics.resultId,
-          course: courseIdStr ? {
-            _id: courseIdStr,
-            id: courseIdStr,
-            courseTitle: finalCourseName || '',
-            title: finalCourseName || '',
-            name: finalCourseName || ''
-          } : null,
-          studentsAttended: countMap[exam._id.toString()] || 0
-        };
-      });
-
-      const pagination = buildPaginationResponse(total, page, limit);
-
-      return res.status(200).json({
-        success: true,
-        count: formattedExams.length,
-        data: formattedExams,
-        pagination
-      });
-    } catch (error) {
-      console.error('Error fetching Grand Mock exams:', error);
-      return res.status(500).json({
-        success: false,
-        message: 'Failed to fetch Grand Mock exams.',
-        error: error.message
-      });
-    }
-  }
-
-  /**
-   * GET /api/exams/grand-mock/:id
-   * Fetches a single grand mock exam by ID including all questions.
-   */
-  async function getGrandMockById(req, res) {
-    try {
-      const { id } = req.params;
-
-      if (!mongoose.Types.ObjectId.isValid(id)) {
-        return res.status(400).json({
-          success: false,
-          message: 'Invalid Exam ID format.'
-        });
       }
-
-      const exam = await Exam.findById(id).lean();
-
-      if (!exam) {
-        return res.status(404).json({
-          success: false,
-          message: 'Grand Mock Exam not found.'
-        });
+    } else {
+      // General endpoint (e.g. GET /api/exams - Admin test history listing):
+      // Returns ALL tests including course tests and grand mocks!
+      if (reqQuery.courseId && String(reqQuery.courseId).trim()) {
+        filter.courseId = String(reqQuery.courseId).trim();
+      } else {
+        // Defensive exclusion: Normal test history must never return Unani exams
+        filter.courseId = { $nin: ['unani', 'UNANI', 'Unani'] };
       }
-
-      if (req.user && req.user.role === 'student' && !isPublishedForStudents(exam)) {
-        return res.status(404).json({ success: false, message: 'Grand Mock Exam not found.' });
-      }
-
-      const { courseName, moduleName } = await resolveCourseAndModuleNames(exam);
-
-      // Add student authorization filter
       if (req.user && req.user.role === 'student') {
         const Student = require('../models/Student');
+        const { getStudentEnrolledCourseIds } = require('../utils/courseAccessHelper');
         const studentId = req.user.studentId || req.user.id || req.user._id;
         let student = null;
         if (studentId && mongoose.Types.ObjectId.isValid(studentId)) {
@@ -1120,27 +1058,118 @@ async function getAllGrandMocks(req, res) {
           student = await Student.findOne({ email: req.user.email.toLowerCase() });
         }
 
-        if (!student) {
-          return res.status(403).json({ success: false, message: 'Student profile not found.' });
-        }
-        if (student.accountStatus && !['Approved', 'Active', 'approved', 'active'].includes(student.accountStatus) &&
-          student.status && !['Approved', 'Active', 'approved', 'active'].includes(student.status)) {
-          return res.status(403).json({ success: false, message: 'Account is not active or approved.' });
+        // ── Multi-course: collect ALL enrolled course IDs ──────────────────────
+        const enrolledSource = student || {};
+        const { rawIds, objectIds } = getStudentEnrolledCourseIds(enrolledSource);
+        // Also include from JWT claims (in case DB doc is stale)
+        if (Array.isArray(req.user.courseIds)) {
+          req.user.courseIds.forEach(id => { const s = String(id || '').trim(); if (s && !rawIds.includes(s)) rawIds.push(s); });
         }
 
-        // Only verify course access if this exam is explicitly a course test
-        if (normalizeTestType(exam.testType) === 'course_test') {
-          const hasAccess = await verifyStudentCourseAccessAny(req.user, getExamAssignedCourseIds(exam));
-          if (!hasAccess) {
-            return res.status(403).json({ success: false, message: 'You are not authorized to access this exam.' });
-          }
+        const courseOrFilter = [];
+        if (objectIds.length > 0) courseOrFilter.push({ courseId: { $in: objectIds } });
+        if (rawIds.length > 0) {
+          courseOrFilter.push({ courseId: { $in: rawIds } });
+          const moreObjIds = rawIds.filter(id => mongoose.Types.ObjectId.isValid(id)).map(id => new mongoose.Types.ObjectId(id));
+          if (moreObjIds.length > 0) courseOrFilter.push({ courseId: { $in: moreObjIds } });
         }
+
+        filter.$or = [
+          ...courseOrFilter.map(c => ({ ...c, testType: 'course_test' })),
+          { testType: 'grand_mock' },
+          { testType: { $regex: /^(grand[-_ ]?mock|mock)$/i } },
+          { testType: { $exists: false } },
+          { testType: null },
+          { testType: '' }
+        ];
       }
+      // For Admins / Staff: no testType restriction, so all tests are returned!
+    }
 
+    // Support search query on exam title, courseName & moduleName
+    if (reqQuery.search && typeof reqQuery.search === 'string' && reqQuery.search.trim()) {
+      const searchStr = reqQuery.search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const searchRegex = new RegExp(searchStr, 'i');
+      const searchCondition = [
+        { title: searchRegex },
+        { courseName: searchRegex },
+        { moduleName: searchRegex }
+      ];
+      if (filter.$or) {
+        filter.$and = [{ $or: filter.$or }, { $or: searchCondition }];
+        delete filter.$or;
+      } else {
+        filter.$or = searchCondition;
+      }
+    }
+
+    if (req.user && req.user.role === 'student') {
+      applyStudentPublishedFilter(filter);
+    }
+
+    // ── Pagination ──
+    let page, limit, skip;
+    try {
+      ({ page, limit, skip } = parsePaginationParams(reqQuery, { defaultLimit: 20 }));
+    } catch (pErr) {
+      return res.status(pErr.statusCode || 400).json({ success: false, message: pErr.message });
+    }
+
+    // Run count + paginated find concurrently
+    const [total, exams] = await Promise.all([
+      Exam.countDocuments(filter),
+      Exam.find(filter)
+        .select('-questions')
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean()
+    ]);
+
+    const examIds = exams.map(e => e._id);
+
+    // Run attendance aggregation, attempt map, and batch course resolution concurrently
+    const TestResult = mongoose.models.TestResult || require('../src/common/models/testResult.model');
+    const candidateIds = req.user ? await getStudentCandidateIds(req.user) : [];
+
+    const [attendanceCounts, attemptMap, courseMap] = await Promise.all([
+      TestResult.aggregate([
+        { $match: { examId: { $in: examIds } } },
+        { $group: { _id: { examId: '$examId', studentId: '$studentId' } } },
+        { $group: { _id: '$_id.examId', studentsAttended: { $sum: 1 } } }
+      ]),
+      candidateIds.length > 0
+        ? getStudentExamAttemptMap(candidateIds, examIds)
+        : Promise.resolve(new Map()),
+      batchResolveCourseNames(exams)
+    ]);
+
+    const countMap = {};
+    attendanceCounts.forEach(item => {
+      countMap[item._id.toString()] = item.studentsAttended;
+    });
+
+    const formattedExams = exams.map((exam) => {
+      let courseName = exam.courseName || null;
+      let moduleName = exam.moduleName || null;
       const rawCourseId = exam.courseId ? (typeof exam.courseId === 'object' && exam.courseId._id ? exam.courseId._id.toString() : exam.courseId.toString()).trim() : '';
       const courseIdStr = (rawCourseId && rawCourseId !== 'null' && rawCourseId !== 'undefined') ? rawCourseId : null;
       const rawModuleId = exam.moduleId ? (typeof exam.moduleId === 'object' && exam.moduleId._id ? exam.moduleId._id.toString() : exam.moduleId.toString()).trim() : '';
       const moduleIdStr = (rawModuleId && rawModuleId !== 'null' && rawModuleId !== 'undefined') ? rawModuleId : null;
+
+      // Resolve from batch map instead of N+1 query
+      if (courseIdStr && (!courseName || !moduleName)) {
+        const foundCourse = courseMap.get(courseIdStr);
+        if (foundCourse) {
+          if (!courseName) courseName = foundCourse.courseTitle || foundCourse.title || foundCourse.name || null;
+          if (moduleIdStr && !moduleName && Array.isArray(foundCourse.modules)) {
+            const modObj = foundCourse.modules.find(
+              (m) => m && ((m._id && m._id.toString() === moduleIdStr) || m.moduleName === moduleIdStr)
+            );
+            if (modObj) moduleName = modObj.moduleName || null;
+          }
+        }
+      }
 
       let normalizedType = exam.testType ? normalizeTestType(exam.testType) : null;
       if (!normalizedType || normalizedType === 'grand_mock') {
@@ -1152,64 +1181,17 @@ async function getAllGrandMocks(req, res) {
         normalizedType = courseIdStr ? 'course_test' : 'grand_mock';
       }
 
-      if ((req.user?.role || '').toLowerCase().trim() === 'student') {
-        const examStatus = exam.status === undefined || exam.status === null || String(exam.status).trim() === ''
-          ? 'published'
-          : String(exam.status).trim().toLowerCase();
-        if (examStatus !== 'published') {
-          return res.status(404).json({ success: false, message: 'Exam not found.' });
-        }
-        if (normalizedType === 'course_test') {
-          const assignedCourseIds = getExamAssignedCourseIds(exam);
-          if (assignedCourseIds.length === 0) {
-            return res.status(404).json({ success: false, message: 'Course Test not found.' });
-          }
-          const hasCourseAccess = await verifyStudentCourseAccessAny(req.user, assignedCourseIds);
-          if (!hasCourseAccess) {
-            return res.status(403).json({ success: false, message: 'You are not authorized to access this exam.' });
-          }
-        }
-      }
-
       const finalCourseName = courseName || exam.courseName || null;
       const finalModuleName = moduleName || exam.moduleName || null;
       const resolvedTotalQuestions = exam.totalQuestions !== undefined && exam.totalQuestions !== null
         ? exam.totalQuestions
         : (Array.isArray(exam.questions) ? exam.questions.length : 0);
 
-      const formattedQuestions = await Promise.all(
-        (exam.questions || []).map(async q => {
-          const cOpt = q.correctOption
-            ? q.correctOption.toString().toUpperCase()
-            : null;
-          let formattedQuestion = {
-            ...q,
-            questionType: q.questionType || 'standard_mcq',
-            questionData: q.questionData || null,
-            imageCaption: q.imageCaption || null,
-            optionImages: q.optionImages || null,
-            correctAnswer: cOpt,
-            correctOptionText: q.options && cOpt ? q.options[cOpt] : null,
-            correctAnswerText: q.options && cOpt ? q.options[cOpt] : null
-          };
-          formattedQuestion = await signQuestionMediaLinks(formattedQuestion, (url) => signImageForViewer(url, req.user));
-          const isStudent = (req.user?.role || '').toLowerCase().trim() === 'student';
-          return isStudent
-            ? sanitizeQuestionForStudent(formattedQuestion)
-            : formattedQuestion;
-        })
-      );
-
-      const candidateIds = req.user ? await getStudentCandidateIds(req.user) : [];
-      const attemptMap = candidateIds.length > 0
-        ? await getStudentExamAttemptMap(candidateIds, [exam._id])
-        : new Map();
       const resultsForExam = attemptMap.get(exam._id.toString()) || [];
       const metrics = computeExamAttemptMetrics(exam, resultsForExam);
 
-      const formattedExam = {
+      return {
         ...exam,
-        questions: formattedQuestions,
         courseId: courseIdStr,
         courseName: finalCourseName,
         moduleId: moduleIdStr,
@@ -1240,510 +1222,700 @@ async function getAllGrandMocks(req, res) {
           courseTitle: finalCourseName || '',
           title: finalCourseName || '',
           name: finalCourseName || ''
-        } : null
+        } : null,
+        studentsAttended: countMap[exam._id.toString()] || 0
       };
+    });
 
-      return res.status(200).json({
-        success: true,
-        data: formattedExam
-      });
-    } catch (error) {
-      console.error('Error fetching Grand Mock Exam by ID:', error);
-      return res.status(500).json({
+    const pagination = buildPaginationResponse(total, page, limit);
+
+    return res.status(200).json({
+      success: true,
+      count: formattedExams.length,
+      data: formattedExams,
+      pagination
+    });
+  } catch (error) {
+    console.error('Error fetching Grand Mock exams:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch Grand Mock exams.',
+      error: error.message
+    });
+  }
+}
+
+/**
+ * GET /api/exams/grand-mock/:id
+ * Fetches a single grand mock exam by ID including all questions.
+ */
+async function getGrandMockById(req, res) {
+  try {
+    const { id } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
         success: false,
-        message: 'Failed to fetch Grand Mock Exam details.',
-        error: error.message
+        message: 'Invalid Exam ID format.'
       });
     }
-  }
 
-  /**
-   * PUT /api/exams/grand-mock/:id
-   * Admin: Update an existing Grand Mock Exam's metadata and/or questions.
-   * All fields are optional — only the fields sent in the body will be updated.
-   */
-  async function updateGrandMockExam(req, res) {
-    try {
-      const { id } = req.params;
+    const exam = await Exam.findById(id).lean();
 
-      if (!mongoose.Types.ObjectId.isValid(id)) {
-        return res.status(400).json({
-          success: false,
-          message: 'Invalid Exam ID format.'
-        });
-      }
-
-      const exam = await Exam.findById(id);
-      if (!exam) {
-        return res.status(404).json({
-          success: false,
-          message: 'Grand Mock Exam not found.'
-        });
-      }
-
-      const updates = {};
-      const hasCourseIdsUpdate = Object.prototype.hasOwnProperty.call(req.body, 'courseIds');
-      const isCourseTestUpdate = normalizeTestType(req.body.testType || exam.testType) === 'course_test';
-      if (hasCourseIdsUpdate && isCourseTestUpdate && !Array.isArray(req.body.courseIds)) {
-        return res.status(400).json({ success: false, message: 'courseIds must be an array of course identifiers.' });
-      }
-
-      if (req.body.title !== undefined) updates.title = req.body.title.trim();
-      if (req.body.testType !== undefined && req.body.testType !== null && req.body.testType !== '') {
-        updates.testType = normalizeTestType(req.body.testType);
-      }
-      if (req.body.status !== undefined) {
-        const normalizedStatus = normalizeExamStatus(req.body.status, null);
-        if (!normalizedStatus) {
-          return res.status(400).json({ success: false, message: 'status must be either Draft or Published.' });
-        }
-        updates.status = normalizedStatus;
-      }
-      if (hasCourseIdsUpdate && isCourseTestUpdate) {
-        updates.courseIds = normalizeExamCourseIds(req.body.courseIds);
-        const requestedPrimaryCourseId = req.body.courseId !== undefined && req.body.courseId !== null
-          ? String(req.body.courseId).trim()
-          : '';
-        updates.courseId = updates.courseIds.find((id) => id.toLowerCase() === requestedPrimaryCourseId.toLowerCase())
-          || updates.courseIds[0]
-          || null;
-      } else if (req.body.courseId !== undefined) {
-        updates.courseId = (req.body.courseId !== null && String(req.body.courseId).trim() !== '')
-          ? String(req.body.courseId).trim()
-          : null;
-        if (isCourseTestUpdate) updates.courseIds = updates.courseId ? [updates.courseId] : [];
-      }
-      if (req.body.moduleId !== undefined) {
-        updates.moduleId = (req.body.moduleId !== null && String(req.body.moduleId).trim() !== '')
-          ? String(req.body.moduleId).trim()
-          : null;
-      }
-      if (req.body.courseIds !== undefined) {
-        if (!Array.isArray(req.body.courseIds)) {
-          return res.status(400).json({ success: false, message: 'courseIds must be an array.' });
-        }
-        updates.courseIds = [...new Set(req.body.courseIds
-          .map((value) => String(value || '').trim()).filter(Boolean))];
-      }
-      if (req.body.moduleIds !== undefined) {
-        if (!Array.isArray(req.body.moduleIds)) {
-          return res.status(400).json({ success: false, message: 'moduleIds must be an array.' });
-        }
-        updates.moduleIds = [...new Set(req.body.moduleIds
-          .map((value) => String(value || '').trim()).filter(Boolean))];
-        updates.moduleId = updates.moduleIds[0] || null;
-      } else if (req.body.moduleId !== undefined) {
-        updates.moduleIds = updates.moduleId ? [updates.moduleId] : [];
-      }
-      if (req.body.courseName !== undefined) {
-        updates.courseName = req.body.courseName ? String(req.body.courseName).trim() : null;
-      }
-      if (req.body.moduleName !== undefined) {
-        updates.moduleName = req.body.moduleName ? String(req.body.moduleName).trim() : null;
-      }
-      if (req.body.marksPerQuestion !== undefined) {
-        const parsedMarks = Number(req.body.marksPerQuestion);
-        if (isNaN(parsedMarks) || parsedMarks <= 0) {
-          return res.status(400).json({ success: false, message: 'marksPerQuestion must be a positive number.' });
-        }
-        updates.marksPerQuestion = parsedMarks;
-      }
-      if (req.body.durationMinutes !== undefined) {
-        const parsedDuration = Number(req.body.durationMinutes);
-        if (isNaN(parsedDuration) || parsedDuration <= 0) {
-          return res.status(400).json({ success: false, message: 'durationMinutes must be a positive number.' });
-        }
-        updates.durationMinutes = parsedDuration;
-      }
-      if (req.body.totalQuestions !== undefined) {
-        const parsedTotal = Number(req.body.totalQuestions);
-        if (isNaN(parsedTotal) || parsedTotal <= 0) {
-          return res.status(400).json({ success: false, message: 'totalQuestions must be a positive number.' });
-        }
-        updates.totalQuestions = parsedTotal;
-      }
-
-      const rawNegMark = req.body.negativeMark !== undefined
-        ? req.body.negativeMark
-        : (req.body.negativeMarks !== undefined ? req.body.negativeMarks : req.body.negativeMarkPenalty);
-
-      if (rawNegMark !== undefined && rawNegMark !== null && rawNegMark !== '') {
-        const parsedNegMark = Number(rawNegMark);
-        if (isNaN(parsedNegMark) || parsedNegMark < 0) {
-          return res.status(400).json({
-            success: false,
-            message: 'negativeMark must be a valid non-negative number.'
-          });
-        }
-        updates.negativeMark = parsedNegMark;
-        updates.negativeMarkPenalty = parsedNegMark;
-      }
-
-      if (req.body.questions !== undefined) {
-        const mergedRes = mergeExamQuestionsWithExisting(exam.questions, req.body.questions);
-        if (!mergedRes.valid) {
-          return res.status(400).json({
-            success: false,
-            message: mergedRes.error
-          });
-        }
-        const questionValidation = validateAndSanitizeQuestions(mergedRes.questions);
-        if (!questionValidation.valid) {
-          return res.status(400).json({
-            success: false,
-            message: questionValidation.error
-          });
-        }
-        updates.questions = questionValidation.questions;
-        if (!updates.totalQuestions && !req.body.totalQuestions) {
-          updates.totalQuestions = questionValidation.questions.length;
-        }
-      }
-
-      const effectiveStatus = updates.status || normalizeExamStatus(exam.status);
-      const questionsForPublishCheck = updates.questions || exam.questions;
-      const publishCheck = validateExamPublishReadiness(questionsForPublishCheck, effectiveStatus);
-      if (!publishCheck.valid) {
-        return res.status(400).json({
-          success: false,
-          message: publishCheck.error
-        });
-      }
-
-      const effectiveTestType = updates.testType || exam.testType;
-      const effectiveCourseId = Object.prototype.hasOwnProperty.call(updates, 'courseId') ? updates.courseId : exam.courseId;
-      const effectiveModuleIds = Object.prototype.hasOwnProperty.call(updates, 'moduleIds')
-        ? updates.moduleIds
-        : (Array.isArray(exam.moduleIds) && exam.moduleIds.length ? exam.moduleIds : (exam.moduleId ? [exam.moduleId] : []));
-      const effectiveCourseIds = Object.prototype.hasOwnProperty.call(updates, 'courseIds')
-        ? updates.courseIds
-        : getExamAssignedCourseIds({ courseIds: exam.courseIds, courseId: effectiveCourseId });
-
-      if (normalizeTestType(effectiveTestType) === 'course_test' && effectiveCourseIds.length === 0) {
-        return res.status(400).json({ success: false, message: 'At least one course must be selected for Course Tests.' });
-      }
-
-      if (normalizeTestType(effectiveTestType) === 'course_test' && effectiveModuleIds.length && String(effectiveCourseId || '').toLowerCase() !== 'unani') {
-        const validation = await resolveCourseTestModules(effectiveCourseId, effectiveCourseIds, effectiveModuleIds);
-        if (!validation.valid) return res.status(400).json({ success: false, message: validation.message });
-        const firstModule = (validation.modules || [])[0];
-        if (firstModule) {
-          const moduleCourse = (validation.courses || []).find((course) =>
-            (course.modules || []).some((item) => String(item._id) === String(firstModule._id) || item.moduleName === firstModule.moduleName));
-          if (moduleCourse) {
-            updates.courseId = moduleCourse.courseId || moduleCourse._id.toString();
-            if (!updates.courseName && moduleCourse.courseTitle) updates.courseName = moduleCourse.courseTitle;
-          }
-          if (!updates.moduleName) updates.moduleName = firstModule.moduleName || null;
-        }
-      }
-
-      if (Object.keys(updates).length === 0) {
-        return res.status(400).json({
-          success: false,
-          message: 'No valid fields provided for update.'
-        });
-      }
-
-      const updatedExam = await Exam.findByIdAndUpdate(
-        id,
-        { $set: updates },
-        { new: true, runValidators: true }
-      );
-
-      const statusUpdatedToPublished =
-        updates.status && String(updates.status).toLowerCase() === 'published';
-      void logAdminEvent(req, {
-        actionType: statusUpdatedToPublished ? 'exam_published' : 'exam_updated',
-        category: 'exam',
-        title: statusUpdatedToPublished ? 'Exam published' : 'Exam updated',
-        description: `${statusUpdatedToPublished ? 'Published' : 'Updated'} exam "${updatedExam?.title || id}"`,
-        metadata: {
-          examId: String(id),
-          examTitle: updatedExam?.title || '',
-          status: updatedExam?.status || '',
-        },
-      });
-
-      return res.status(200).json({
-        success: true,
-        message: 'Grand Mock Exam updated successfully.',
-        exam: await signExamQuestions(updatedExam, req.user)
-      });
-    } catch (error) {
-      console.error('Error updating Grand Mock Exam:', error);
-      return res.status(500).json({
+    if (!exam) {
+      return res.status(404).json({
         success: false,
-        message: 'Failed to update Grand Mock Exam.',
-        error: error.message
+        message: 'Grand Mock Exam not found.'
       });
     }
+
+    if (req.user && req.user.role === 'student' && !isPublishedForStudents(exam)) {
+      return res.status(404).json({ success: false, message: 'Grand Mock Exam not found.' });
+    }
+
+    const { courseName, moduleName } = await resolveCourseAndModuleNames(exam);
+
+    // Add student authorization filter
+    if (req.user && req.user.role === 'student') {
+      const Student = require('../models/Student');
+      const studentId = req.user.studentId || req.user.id || req.user._id;
+      let student = null;
+      if (studentId && mongoose.Types.ObjectId.isValid(studentId)) {
+        student = await Student.findOne({
+          $or: [
+            { _id: new mongoose.Types.ObjectId(studentId) },
+            { userId: new mongoose.Types.ObjectId(studentId) }
+          ]
+        });
+      }
+      if (!student && req.user.email) {
+        student = await Student.findOne({ email: req.user.email.toLowerCase() });
+      }
+
+      if (!student) {
+        return res.status(403).json({ success: false, message: 'Student profile not found.' });
+      }
+      if (student.accountStatus && !['Approved', 'Active', 'approved', 'active'].includes(student.accountStatus) &&
+        student.status && !['Approved', 'Active', 'approved', 'active'].includes(student.status)) {
+        return res.status(403).json({ success: false, message: 'Account is not active or approved.' });
+      }
+
+      // Only verify course access if this exam is explicitly a course test
+      if (normalizeTestType(exam.testType) === 'course_test') {
+        const hasAccess = await verifyStudentCourseAccessAny(req.user, getExamAssignedCourseIds(exam));
+        if (!hasAccess) {
+          return res.status(403).json({ success: false, message: 'You are not authorized to access this exam.' });
+        }
+      }
+    }
+
+    const rawCourseId = exam.courseId ? (typeof exam.courseId === 'object' && exam.courseId._id ? exam.courseId._id.toString() : exam.courseId.toString()).trim() : '';
+    const courseIdStr = (rawCourseId && rawCourseId !== 'null' && rawCourseId !== 'undefined') ? rawCourseId : null;
+    const rawModuleId = exam.moduleId ? (typeof exam.moduleId === 'object' && exam.moduleId._id ? exam.moduleId._id.toString() : exam.moduleId.toString()).trim() : '';
+    const moduleIdStr = (rawModuleId && rawModuleId !== 'null' && rawModuleId !== 'undefined') ? rawModuleId : null;
+
+    let normalizedType = exam.testType ? normalizeTestType(exam.testType) : null;
+    if (!normalizedType || normalizedType === 'grand_mock') {
+      if (courseIdStr && (exam.testType === 'course_test' || !exam.testType)) {
+        normalizedType = 'course_test';
+      }
+    }
+    if (!normalizedType) {
+      normalizedType = courseIdStr ? 'course_test' : 'grand_mock';
+    }
+
+    if ((req.user?.role || '').toLowerCase().trim() === 'student') {
+      const examStatus = exam.status === undefined || exam.status === null || String(exam.status).trim() === ''
+        ? 'published'
+        : String(exam.status).trim().toLowerCase();
+      if (examStatus !== 'published') {
+        return res.status(404).json({ success: false, message: 'Exam not found.' });
+      }
+      if (normalizedType === 'course_test') {
+        const assignedCourseIds = getExamAssignedCourseIds(exam);
+        if (assignedCourseIds.length === 0) {
+          return res.status(404).json({ success: false, message: 'Course Test not found.' });
+        }
+        const hasCourseAccess = await verifyStudentCourseAccessAny(req.user, assignedCourseIds);
+        if (!hasCourseAccess) {
+          return res.status(403).json({ success: false, message: 'You are not authorized to access this exam.' });
+        }
+      }
+    }
+
+    const finalCourseName = courseName || exam.courseName || null;
+    const finalModuleName = moduleName || exam.moduleName || null;
+    const resolvedTotalQuestions = exam.totalQuestions !== undefined && exam.totalQuestions !== null
+      ? exam.totalQuestions
+      : (Array.isArray(exam.questions) ? exam.questions.length : 0);
+
+    const formattedQuestions = await Promise.all(
+      (exam.questions || []).map(async q => {
+        const cOpt = q.correctOption
+          ? q.correctOption.toString().toUpperCase()
+          : null;
+        let formattedQuestion = {
+          ...q,
+          questionType: q.questionType || 'standard_mcq',
+          questionData: q.questionData || null,
+          imageCaption: q.imageCaption || null,
+          optionImages: q.optionImages || null,
+          correctAnswer: cOpt,
+          correctOptionText: q.options && cOpt ? q.options[cOpt] : null,
+          correctAnswerText: q.options && cOpt ? q.options[cOpt] : null
+        };
+        formattedQuestion = await signQuestionMediaLinks(formattedQuestion, (url) => signImageForViewer(url, req.user));
+        const isStudent = (req.user?.role || '').toLowerCase().trim() === 'student';
+        return isStudent
+          ? sanitizeQuestionForStudent(formattedQuestion)
+          : formattedQuestion;
+      })
+    );
+
+    const candidateIds = req.user ? await getStudentCandidateIds(req.user) : [];
+    const attemptMap = candidateIds.length > 0
+      ? await getStudentExamAttemptMap(candidateIds, [exam._id])
+      : new Map();
+    const resultsForExam = attemptMap.get(exam._id.toString()) || [];
+    const metrics = computeExamAttemptMetrics(exam, resultsForExam);
+
+    const formattedExam = {
+      ...exam,
+      questions: formattedQuestions,
+      courseId: courseIdStr,
+      courseName: finalCourseName,
+      moduleId: moduleIdStr,
+      moduleName: finalModuleName,
+      testType: normalizedType,
+      totalQuestions: resolvedTotalQuestions,
+      questionsCount: resolvedTotalQuestions,
+      durationMinutes: exam.durationMinutes ?? 0,
+      marksPerQuestion: exam.marksPerQuestion ?? 1,
+      negativeMark: exam.negativeMark !== undefined && exam.negativeMark !== null
+        ? exam.negativeMark
+        : (exam.negativeMarkPenalty ?? 0),
+      negativeMarkPenalty: exam.negativeMarkPenalty !== undefined && exam.negativeMarkPenalty !== null
+        ? exam.negativeMarkPenalty
+        : (exam.negativeMark ?? 0),
+      status: normalizeExamStatus(exam.status),
+      attemptStatus: metrics.attemptStatus,
+      hasAttempted: metrics.hasAttempted,
+      isCompleted: metrics.isCompleted,
+      previousScore: metrics.previousScore,
+      score: metrics.score,
+      lastAttemptedAt: metrics.lastAttemptedAt,
+      submittedAt: metrics.submittedAt,
+      resultId: metrics.resultId,
+      course: courseIdStr ? {
+        _id: courseIdStr,
+        id: courseIdStr,
+        courseTitle: finalCourseName || '',
+        title: finalCourseName || '',
+        name: finalCourseName || ''
+      } : null
+    };
+
+    return res.status(200).json({
+      success: true,
+      data: formattedExam
+    });
+  } catch (error) {
+    console.error('Error fetching Grand Mock Exam by ID:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch Grand Mock Exam details.',
+      error: error.message
+    });
   }
+}
+
+/**
+ * PUT /api/exams/grand-mock/:id
+ * Admin: Update an existing Grand Mock Exam's metadata and/or questions.
+ * All fields are optional — only the fields sent in the body will be updated.
+ */
+async function updateGrandMockExam(req, res) {
+  try {
+    const { id } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid Exam ID format.'
+      });
+    }
+
+    const exam = await Exam.findById(id);
+    if (!exam) {
+      return res.status(404).json({
+        success: false,
+        message: 'Grand Mock Exam not found.'
+      });
+    }
+
+    const updates = {};
+    const hasCourseIdsUpdate = Object.prototype.hasOwnProperty.call(req.body, 'courseIds');
+    const isCourseTestUpdate = normalizeTestType(req.body.testType || exam.testType) === 'course_test';
+    if (hasCourseIdsUpdate && isCourseTestUpdate && !Array.isArray(req.body.courseIds)) {
+      return res.status(400).json({ success: false, message: 'courseIds must be an array of course identifiers.' });
+    }
+
+    if (req.body.title !== undefined) updates.title = req.body.title.trim();
+    if (req.body.testType !== undefined && req.body.testType !== null && req.body.testType !== '') {
+      updates.testType = normalizeTestType(req.body.testType);
+    }
+    if (req.body.status !== undefined) {
+      const normalizedStatus = normalizeExamStatus(req.body.status, null);
+      if (!normalizedStatus) {
+        return res.status(400).json({ success: false, message: 'status must be either Draft or Published.' });
+      }
+      updates.status = normalizedStatus;
+    }
+    if (hasCourseIdsUpdate && isCourseTestUpdate) {
+      updates.courseIds = normalizeExamCourseIds(req.body.courseIds);
+      const requestedPrimaryCourseId = req.body.courseId !== undefined && req.body.courseId !== null
+        ? String(req.body.courseId).trim()
+        : '';
+      updates.courseId = updates.courseIds.find((id) => id.toLowerCase() === requestedPrimaryCourseId.toLowerCase())
+        || updates.courseIds[0]
+        || null;
+    } else if (req.body.courseId !== undefined) {
+      updates.courseId = (req.body.courseId !== null && String(req.body.courseId).trim() !== '')
+        ? String(req.body.courseId).trim()
+        : null;
+      if (isCourseTestUpdate) updates.courseIds = updates.courseId ? [updates.courseId] : [];
+    }
+    if (req.body.moduleId !== undefined) {
+      updates.moduleId = (req.body.moduleId !== null && String(req.body.moduleId).trim() !== '')
+        ? String(req.body.moduleId).trim()
+        : null;
+    }
+    if (req.body.courseIds !== undefined) {
+      if (!Array.isArray(req.body.courseIds)) {
+        return res.status(400).json({ success: false, message: 'courseIds must be an array.' });
+      }
+      updates.courseIds = [...new Set(req.body.courseIds
+        .map((value) => String(value || '').trim()).filter(Boolean))];
+    }
+    if (req.body.moduleIds !== undefined) {
+      if (!Array.isArray(req.body.moduleIds)) {
+        return res.status(400).json({ success: false, message: 'moduleIds must be an array.' });
+      }
+      updates.moduleIds = [...new Set(req.body.moduleIds
+        .map((value) => String(value || '').trim()).filter(Boolean))];
+      updates.moduleId = updates.moduleIds[0] || null;
+    } else if (req.body.moduleId !== undefined) {
+      updates.moduleIds = updates.moduleId ? [updates.moduleId] : [];
+    }
+    if (req.body.courseName !== undefined) {
+      updates.courseName = req.body.courseName ? String(req.body.courseName).trim() : null;
+    }
+    if (req.body.moduleName !== undefined) {
+      updates.moduleName = req.body.moduleName ? String(req.body.moduleName).trim() : null;
+    }
+    if (req.body.marksPerQuestion !== undefined) {
+      const parsedMarks = Number(req.body.marksPerQuestion);
+      if (isNaN(parsedMarks) || parsedMarks <= 0) {
+        return res.status(400).json({ success: false, message: 'marksPerQuestion must be a positive number.' });
+      }
+      updates.marksPerQuestion = parsedMarks;
+    }
+    if (req.body.durationMinutes !== undefined) {
+      const parsedDuration = Number(req.body.durationMinutes);
+      if (isNaN(parsedDuration) || parsedDuration <= 0) {
+        return res.status(400).json({ success: false, message: 'durationMinutes must be a positive number.' });
+      }
+      updates.durationMinutes = parsedDuration;
+    }
+    if (req.body.totalQuestions !== undefined) {
+      const parsedTotal = Number(req.body.totalQuestions);
+      if (isNaN(parsedTotal) || parsedTotal <= 0) {
+        return res.status(400).json({ success: false, message: 'totalQuestions must be a positive number.' });
+      }
+      updates.totalQuestions = parsedTotal;
+    }
+
+    const rawNegMark = req.body.negativeMark !== undefined
+      ? req.body.negativeMark
+      : (req.body.negativeMarks !== undefined ? req.body.negativeMarks : req.body.negativeMarkPenalty);
+
+    if (rawNegMark !== undefined && rawNegMark !== null && rawNegMark !== '') {
+      const parsedNegMark = Number(rawNegMark);
+      if (isNaN(parsedNegMark) || parsedNegMark < 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'negativeMark must be a valid non-negative number.'
+        });
+      }
+      updates.negativeMark = parsedNegMark;
+      updates.negativeMarkPenalty = parsedNegMark;
+    }
+
+    if (req.body.questions !== undefined) {
+      const mergedRes = mergeExamQuestionsWithExisting(exam.questions, req.body.questions);
+      if (!mergedRes.valid) {
+        return res.status(400).json({
+          success: false,
+          message: mergedRes.error
+        });
+      }
+      const questionValidation = validateAndSanitizeQuestions(mergedRes.questions);
+      if (!questionValidation.valid) {
+        return res.status(400).json({
+          success: false,
+          message: questionValidation.error
+        });
+      }
+      updates.questions = questionValidation.questions;
+      if (!updates.totalQuestions && !req.body.totalQuestions) {
+        updates.totalQuestions = questionValidation.questions.length;
+      }
+    }
+
+    const effectiveStatus = updates.status || normalizeExamStatus(exam.status);
+    const questionsForPublishCheck = updates.questions || exam.questions;
+    const publishCheck = validateExamPublishReadiness(questionsForPublishCheck, effectiveStatus);
+    if (!publishCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        message: publishCheck.error
+      });
+    }
+
+    const effectiveTestType = updates.testType || exam.testType;
+    const effectiveCourseId = Object.prototype.hasOwnProperty.call(updates, 'courseId') ? updates.courseId : exam.courseId;
+    const effectiveModuleIds = Object.prototype.hasOwnProperty.call(updates, 'moduleIds')
+      ? updates.moduleIds
+      : (Array.isArray(exam.moduleIds) && exam.moduleIds.length ? exam.moduleIds : (exam.moduleId ? [exam.moduleId] : []));
+    const effectiveCourseIds = Object.prototype.hasOwnProperty.call(updates, 'courseIds')
+      ? updates.courseIds
+      : getExamAssignedCourseIds({ courseIds: exam.courseIds, courseId: effectiveCourseId });
+
+    if (normalizeTestType(effectiveTestType) === 'course_test' && effectiveCourseIds.length === 0) {
+      return res.status(400).json({ success: false, message: 'At least one course must be selected for Course Tests.' });
+    }
+
+    if (normalizeTestType(effectiveTestType) === 'course_test' && effectiveModuleIds.length && String(effectiveCourseId || '').toLowerCase() !== 'unani') {
+      const validation = await resolveCourseTestModules(effectiveCourseId, effectiveCourseIds, effectiveModuleIds);
+      if (!validation.valid) return res.status(400).json({ success: false, message: validation.message });
+      const firstModule = (validation.modules || [])[0];
+      if (firstModule) {
+        const moduleCourse = (validation.courses || []).find((course) =>
+          (course.modules || []).some((item) => String(item._id) === String(firstModule._id) || item.moduleName === firstModule.moduleName));
+        if (moduleCourse) {
+          updates.courseId = moduleCourse.courseId || moduleCourse._id.toString();
+          if (!updates.courseName && moduleCourse.courseTitle) updates.courseName = moduleCourse.courseTitle;
+        }
+        if (!updates.moduleName) updates.moduleName = firstModule.moduleName || null;
+      }
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'No valid fields provided for update.'
+      });
+    }
+
+    const updatedExam = await Exam.findByIdAndUpdate(
+      id,
+      { $set: updates },
+      { new: true, runValidators: true }
+    );
+
+    const statusUpdatedToPublished =
+      updates.status && String(updates.status).toLowerCase() === 'published';
+    void logAdminEvent(req, {
+      actionType: statusUpdatedToPublished ? 'exam_published' : 'exam_updated',
+      category: 'exam',
+      title: statusUpdatedToPublished ? 'Exam published' : 'Exam updated',
+      description: `${statusUpdatedToPublished ? 'Published' : 'Updated'} exam "${updatedExam?.title || id}"`,
+      metadata: {
+        examId: String(id),
+        examTitle: updatedExam?.title || '',
+        status: updatedExam?.status || '',
+      },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Grand Mock Exam updated successfully.',
+      exam: await signExamQuestions(updatedExam, req.user)
+    });
+  } catch (error) {
+    console.error('Error updating Grand Mock Exam:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to update Grand Mock Exam.',
+      error: error.message
+    });
+  }
+}
 
 /**
  * DELETE /api/exams/:id or /api/exams/grand-mock/:id
  * Admin: Permanently delete a Grand Mock Exam from the database.
  */
 async function deleteGrandMockExam(req, res) {
-      try {
-        const { id } = req.params;
+  try {
+    const { id } = req.params;
 
-        if (!mongoose.Types.ObjectId.isValid(id)) {
-          return res.status(400).json({
-            success: false,
-            message: 'Invalid Exam ID format.'
-          });
-        }
-
-        const exam = await Exam.findByIdAndDelete(id);
-
-        if (!exam) {
-          return res.status(404).json({
-            success: false,
-            message: 'Exam not found.'
-          });
-        }
-
-        // Clean up any associated test results asynchronously
-        try {
-          const TestResult = mongoose.models.TestResult || require('../src/common/models/testResult.model');
-          if (TestResult) {
-            await TestResult.deleteMany({ examId: id });
-          }
-        } catch (cleanupError) {
-          console.warn('[deleteExam] Could not clean up associated test results:', cleanupError.message);
-        }
-
-        void logAdminEvent(req, {
-          actionType: 'exam_deleted',
-          category: 'exam',
-          title: 'Exam deleted',
-          description: `Deleted exam "${exam.title || id}"`,
-          metadata: {
-            examId: String(id),
-            examTitle: exam.title || '',
-          },
-        });
-
-        return res.status(200).json({
-          success: true,
-          message: 'Exam deleted successfully.',
-          deletedExamId: id,
-          data: exam
-        });
-      } catch (error) {
-        console.error('Error deleting Exam:', error);
-        return res.status(500).json({
-          success: false,
-          message: 'Failed to delete Exam.',
-          error: error.message
-        });
-      }
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid Exam ID format.'
+      });
     }
 
-    /**
-     * POST /api/exams/:id/questions
-     * Add a single multi-format question to an existing exam.
-     */
-    async function addQuestionToExam(req, res) {
-      try {
-        const { id } = req.params;
-        if (!mongoose.Types.ObjectId.isValid(id)) {
-          return res.status(400).json({ success: false, message: 'Invalid Exam ID format.' });
-        }
+    const exam = await Exam.findByIdAndDelete(id);
 
-        const exam = await Exam.findById(id);
-        if (!exam) {
-          return res.status(404).json({ success: false, message: 'Grand Mock Exam not found.' });
-        }
-
-        const validation = validateAndSanitizeQuestion(req.body, exam.questions.length);
-        if (!validation.valid) {
-          return res.status(400).json({ success: false, message: validation.error });
-        }
-
-        if (normalizeExamStatus(exam.status) === 'Published' && !isQuestionPublishReady(validation.question)) {
-          return res.status(400).json({
-            success: false,
-            message: 'Cannot add an unapproved or flagged extracted question to a Published exam.',
-          });
-        }
-
-        exam.questions.push(validation.question);
-        exam.totalQuestions = exam.questions.length;
-        await exam.save();
-
-        const addedQuestion = exam.questions[exam.questions.length - 1];
-
-        return res.status(201).json({
-          success: true,
-          message: 'Question added successfully.',
-          question: await signQuestion(addedQuestion, req.user),
-          totalQuestions: exam.totalQuestions
-        });
-      } catch (error) {
-        console.error('Error adding question to exam:', error);
-        return res.status(500).json({ success: false, message: 'Failed to add question to exam.', error: error.message });
-      }
+    if (!exam) {
+      return res.status(404).json({
+        success: false,
+        message: 'Exam not found.'
+      });
     }
 
-    /**
-     * PUT /api/exams/:id/questions/:questionId
-     * Edit a specific question within an exam.
-     */
-    async function updateQuestionInExam(req, res) {
-      try {
-        const { id, questionId } = req.params;
-        if (!mongoose.Types.ObjectId.isValid(id) || !mongoose.Types.ObjectId.isValid(questionId)) {
-          return res.status(400).json({ success: false, message: 'Invalid Exam ID or Question ID format.' });
-        }
-
-        const exam = await Exam.findById(id);
-        if (!exam) {
-          return res.status(404).json({ success: false, message: 'Grand Mock Exam not found.' });
-        }
-
-        const qSubDoc = exam.questions.id(questionId);
-        if (!qSubDoc) {
-          return res.status(404).json({ success: false, message: 'Question not found in exam.' });
-        }
-
-        const mergedInput = mergeQuestionUpdate(qSubDoc.toObject(), req.body);
-
-        const validation = validateAndSanitizeQuestion(mergedInput);
-        if (!validation.valid) {
-          return res.status(400).json({ success: false, message: validation.error });
-        }
-
-        if (normalizeExamStatus(exam.status) === 'Published' && !isQuestionPublishReady(validation.question)) {
-          return res.status(400).json({
-            success: false,
-            message: 'Edited extracted question must be re-approved before saving to a Published exam.',
-          });
-        }
-
-        applyValidatedQuestionToSubDoc(qSubDoc, validation.question);
-
-        await exam.save();
-
-        return res.status(200).json({
-          success: true,
-          message: 'Question updated successfully.',
-          question: await signQuestion(qSubDoc, req.user)
-        });
-      } catch (error) {
-        console.error('Error updating question in exam:', error);
-        return res.status(500).json({ success: false, message: 'Failed to update question in exam.', error: error.message });
+    // Clean up any associated test results asynchronously
+    try {
+      const TestResult = mongoose.models.TestResult || require('../src/common/models/testResult.model');
+      if (TestResult) {
+        await TestResult.deleteMany({ examId: id });
       }
+    } catch (cleanupError) {
+      console.warn('[deleteExam] Could not clean up associated test results:', cleanupError.message);
     }
 
-    /**
-     * POST/PATCH /api/exams/:id/questions/:questionId/review
-     * Dedicated authorized review workflow to approve or reject an extracted question.
-     */
-    async function reviewExamQuestion(req, res) {
-      try {
-        const { id, questionId } = req.params;
-        if (!mongoose.Types.ObjectId.isValid(id) || !mongoose.Types.ObjectId.isValid(questionId)) {
-          return res.status(400).json({ success: false, message: 'Invalid Exam ID or Question ID format.' });
-        }
+    void logAdminEvent(req, {
+      actionType: 'exam_deleted',
+      category: 'exam',
+      title: 'Exam deleted',
+      description: `Deleted exam "${exam.title || id}"`,
+      metadata: {
+        examId: String(id),
+        examTitle: exam.title || '',
+      },
+    });
 
-        const role = (req.user?.role || '').toLowerCase().trim();
-        if (!['admin', 'superadmin'].includes(role)) {
-          return res.status(403).json({ success: false, message: 'Forbidden: Admin role required to review questions.' });
-        }
+    return res.status(200).json({
+      success: true,
+      message: 'Exam deleted successfully.',
+      deletedExamId: id,
+      data: exam
+    });
+  } catch (error) {
+    console.error('Error deleting Exam:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to delete Exam.',
+      error: error.message
+    });
+  }
+}
 
-        const exam = await Exam.findById(id);
-        if (!exam) {
-          return res.status(404).json({ success: false, message: 'Grand Mock Exam not found.' });
-        }
-
-        const qSubDoc = exam.questions.id(questionId);
-        if (!qSubDoc) {
-          return res.status(404).json({ success: false, message: 'Question not found in exam.' });
-        }
-
-        const approved = req.body?.approved !== false;
-        const reviewerId = String(req.user?.id || req.user?._id || req.user?.email || role).trim();
-        const existingObj = qSubDoc.toObject();
-        if (existingObj.extractionSessionId && (mongoose.connection?.readyState === 1 || ExtractionSession.findOne !== mongoose.Model.findOne)) {
-          const session = await ExtractionSession.findOne({ extractionSessionId: existingObj.extractionSessionId });
-          if (!session || (session.expiresAt && new Date(session.expiresAt) <= new Date())) {
-            return res.status(400).json({ success: false, message: 'Extraction session is missing or expired for this question.' });
-          }
-          const matchedItem = Array.isArray(session.items)
-            ? session.items.find((item) => item.extractedQuestionId === existingObj.extractedQuestionId)
-            : null;
-          if (!matchedItem || matchedItem.invalidated) {
-            return res.status(400).json({ success: false, message: 'Extraction record is mismatched or invalidated.' });
-          }
-        }
-        const mergedInput = mergeQuestionUpdate(existingObj, {
-          ...req.body,
-          isExtracted: isExtractionTrackedQuestion(existingObj) ? true : req.body?.isExtracted,
-          approved,
-          needsReview: approved ? false : true,
-          reviewReasons: approved ? [] : (req.body?.reviewReasons ?? existingObj.reviewReasons ?? ['flagged_in_review']),
-          uncertainFields: approved ? [] : (req.body?.uncertainFields ?? existingObj.uncertainFields ?? []),
-        });
-
-        const validation = validateAndSanitizeQuestion(mergedInput);
-        if (!validation.valid) {
-          return res.status(400).json({ success: false, message: validation.error });
-        }
-
-        validation.question.reviewedBy = reviewerId;
-        validation.question.reviewedAt = new Date();
-        applyValidatedQuestionToSubDoc(qSubDoc, validation.question);
-
-        await exam.save();
-
-        return res.status(200).json({
-          success: true,
-          message: approved ? 'Question reviewed and approved.' : 'Question flagged for review.',
-          question: await signQuestion(qSubDoc, req.user)
-        });
-      } catch (error) {
-        console.error('Error reviewing question in exam:', error);
-        return res.status(500).json({ success: false, message: 'Failed to review question in exam.', error: error.message });
-      }
+/**
+ * POST /api/exams/:id/questions
+ * Add a single multi-format question to an existing exam.
+ */
+async function addQuestionToExam(req, res) {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid Exam ID format.' });
     }
 
-    /**
-     * DELETE /api/exams/:id/questions/:questionId
-     * Delete a specific question from an exam.
-     */
-    async function deleteQuestionFromExam(req, res) {
-      try {
-        const { id, questionId } = req.params;
-        if (!mongoose.Types.ObjectId.isValid(id) || !mongoose.Types.ObjectId.isValid(questionId)) {
-          return res.status(400).json({ success: false, message: 'Invalid Exam ID or Question ID format.' });
-        }
+    const exam = await Exam.findById(id);
+    if (!exam) {
+      return res.status(404).json({ success: false, message: 'Grand Mock Exam not found.' });
+    }
 
-        const exam = await Exam.findById(id);
-        if (!exam) {
-          return res.status(404).json({ success: false, message: 'Grand Mock Exam not found.' });
-        }
+    const validation = validateAndSanitizeQuestion(req.body, exam.questions.length);
+    if (!validation.valid) {
+      return res.status(400).json({ success: false, message: validation.error });
+    }
 
-        const qSubDoc = exam.questions.id(questionId);
-        if (!qSubDoc) {
-          return res.status(404).json({ success: false, message: 'Question not found in exam.' });
-        }
+    if (normalizeExamStatus(exam.status) === 'Published' && !isQuestionPublishReady(validation.question)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot add an unapproved or flagged extracted question to a Published exam.',
+      });
+    }
 
-        qSubDoc.deleteOne();
-        exam.totalQuestions = exam.questions.length;
-        await exam.save();
+    exam.questions.push(validation.question);
+    exam.totalQuestions = exam.questions.length;
+    await exam.save();
 
-        return res.status(200).json({
-          success: true,
-          message: 'Question deleted successfully.',
-          totalQuestions: exam.totalQuestions
-        });
-      } catch (error) {
-        console.error('Error deleting question from exam:', error);
-        return res.status(500).json({ success: false, message: 'Failed to delete question from exam.', error: error.message });
+    const addedQuestion = exam.questions[exam.questions.length - 1];
+
+    return res.status(201).json({
+      success: true,
+      message: 'Question added successfully.',
+      question: await signQuestion(addedQuestion, req.user),
+      totalQuestions: exam.totalQuestions
+    });
+  } catch (error) {
+    console.error('Error adding question to exam:', error);
+    return res.status(500).json({ success: false, message: 'Failed to add question to exam.', error: error.message });
+  }
+}
+
+/**
+ * PUT /api/exams/:id/questions/:questionId
+ * Edit a specific question within an exam.
+ */
+async function updateQuestionInExam(req, res) {
+  try {
+    const { id, questionId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id) || !mongoose.Types.ObjectId.isValid(questionId)) {
+      return res.status(400).json({ success: false, message: 'Invalid Exam ID or Question ID format.' });
+    }
+
+    const exam = await Exam.findById(id);
+    if (!exam) {
+      return res.status(404).json({ success: false, message: 'Grand Mock Exam not found.' });
+    }
+
+    const qSubDoc = exam.questions.id(questionId);
+    if (!qSubDoc) {
+      return res.status(404).json({ success: false, message: 'Question not found in exam.' });
+    }
+
+    const mergedInput = mergeQuestionUpdate(qSubDoc.toObject(), req.body);
+
+    const validation = validateAndSanitizeQuestion(mergedInput);
+    if (!validation.valid) {
+      return res.status(400).json({ success: false, message: validation.error });
+    }
+
+    if (normalizeExamStatus(exam.status) === 'Published' && !isQuestionPublishReady(validation.question)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Edited extracted question must be re-approved before saving to a Published exam.',
+      });
+    }
+
+    applyValidatedQuestionToSubDoc(qSubDoc, validation.question);
+
+    await exam.save();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Question updated successfully.',
+      question: await signQuestion(qSubDoc, req.user)
+    });
+  } catch (error) {
+    console.error('Error updating question in exam:', error);
+    return res.status(500).json({ success: false, message: 'Failed to update question in exam.', error: error.message });
+  }
+}
+
+/**
+ * POST/PATCH /api/exams/:id/questions/:questionId/review
+ * Dedicated authorized review workflow to approve or reject an extracted question.
+ */
+async function reviewExamQuestion(req, res) {
+  try {
+    const { id, questionId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id) || !mongoose.Types.ObjectId.isValid(questionId)) {
+      return res.status(400).json({ success: false, message: 'Invalid Exam ID or Question ID format.' });
+    }
+
+    const role = (req.user?.role || '').toLowerCase().trim();
+    if (!['admin', 'superadmin'].includes(role)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Admin role required to review questions.' });
+    }
+
+    const exam = await Exam.findById(id);
+    if (!exam) {
+      return res.status(404).json({ success: false, message: 'Grand Mock Exam not found.' });
+    }
+
+    const qSubDoc = exam.questions.id(questionId);
+    if (!qSubDoc) {
+      return res.status(404).json({ success: false, message: 'Question not found in exam.' });
+    }
+
+    const approved = req.body?.approved !== false;
+    const reviewerId = String(req.user?.id || req.user?._id || req.user?.email || role).trim();
+    const existingObj = qSubDoc.toObject();
+    if (existingObj.extractionSessionId && (mongoose.connection?.readyState === 1 || ExtractionSession.findOne !== mongoose.Model.findOne)) {
+      const session = await ExtractionSession.findOne({ extractionSessionId: existingObj.extractionSessionId });
+      if (!session || (session.expiresAt && new Date(session.expiresAt) <= new Date())) {
+        return res.status(400).json({ success: false, message: 'Extraction session is missing or expired for this question.' });
+      }
+      const matchedItem = Array.isArray(session.items)
+        ? session.items.find((item) => item.extractedQuestionId === existingObj.extractedQuestionId)
+        : null;
+      if (!matchedItem || matchedItem.invalidated) {
+        return res.status(400).json({ success: false, message: 'Extraction record is mismatched or invalidated.' });
       }
     }
+    const mergedInput = mergeQuestionUpdate(existingObj, {
+      ...req.body,
+      isExtracted: isExtractionTrackedQuestion(existingObj) ? true : req.body?.isExtracted,
+      approved,
+      needsReview: approved ? false : true,
+      reviewReasons: approved ? [] : (req.body?.reviewReasons ?? existingObj.reviewReasons ?? ['flagged_in_review']),
+      uncertainFields: approved ? [] : (req.body?.uncertainFields ?? existingObj.uncertainFields ?? []),
+    });
+
+    const validation = validateAndSanitizeQuestion(mergedInput);
+    if (!validation.valid) {
+      return res.status(400).json({ success: false, message: validation.error });
+    }
+
+    validation.question.reviewedBy = reviewerId;
+    validation.question.reviewedAt = new Date();
+    applyValidatedQuestionToSubDoc(qSubDoc, validation.question);
+
+    await exam.save();
+
+    return res.status(200).json({
+      success: true,
+      message: approved ? 'Question reviewed and approved.' : 'Question flagged for review.',
+      question: await signQuestion(qSubDoc, req.user)
+    });
+  } catch (error) {
+    console.error('Error reviewing question in exam:', error);
+    return res.status(500).json({ success: false, message: 'Failed to review question in exam.', error: error.message });
+  }
+}
+
+/**
+ * DELETE /api/exams/:id/questions/:questionId
+ * Delete a specific question from an exam.
+ */
+async function deleteQuestionFromExam(req, res) {
+  try {
+    const { id, questionId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id) || !mongoose.Types.ObjectId.isValid(questionId)) {
+      return res.status(400).json({ success: false, message: 'Invalid Exam ID or Question ID format.' });
+    }
+
+    const exam = await Exam.findById(id);
+    if (!exam) {
+      return res.status(404).json({ success: false, message: 'Grand Mock Exam not found.' });
+    }
+
+    const qSubDoc = exam.questions.id(questionId);
+    if (!qSubDoc) {
+      return res.status(404).json({ success: false, message: 'Question not found in exam.' });
+    }
+
+    qSubDoc.deleteOne();
+    exam.totalQuestions = exam.questions.length;
+    await exam.save();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Question deleted successfully.',
+      totalQuestions: exam.totalQuestions
+    });
+  } catch (error) {
+    console.error('Error deleting question from exam:', error);
+    return res.status(500).json({ success: false, message: 'Failed to delete question from exam.', error: error.message });
+  }
+}
 
 /**
  * GET /api/v1/admin/exams/:examId/results
@@ -1881,14 +2053,14 @@ async function getAdminExamResults(req, res) {
       students = (studentFind && typeof studentFind.lean === 'function')
         ? await studentFind.lean()
         : ((await studentFind) || []);
-    } catch (e) {}
+    } catch (e) { }
 
     try {
       const userFind = UserModel.find({ _id: { $in: validStudentObjectIds } }).select('_id name email phone');
       users = (userFind && typeof userFind.lean === 'function')
         ? await userFind.lean()
         : ((await userFind) || []);
-    } catch (e) {}
+    } catch (e) { }
 
     // Build canonical student mapping and metadata
     const canonicalMap = new Map();
@@ -2204,6 +2376,10 @@ const getExamById = getGrandMockById;
 
 module.exports = {
   extractMCQs,
+  getExtractionJobStatus,
+  acquireExtractionLock,
+  releaseExtractionLock,
+  getExtractionLockState,
   createGrandMockExam,
   createExam,
   saveGrandMock,
