@@ -391,3 +391,261 @@ test('GET /api/admin/activities deduplicates rapid identical entries cleanly', a
     Activity.find = origActFind;
   }
 });
+
+test('GET /api/admin/history builds separated Course Test vs Grand Mock Test Mongo filters', async () => {
+  memoryCache.flush();
+  const adminId = '6ab22e587673467c98bb3701';
+  const token = makeAdminToken(adminId);
+
+  const origAdminFindById = Admin.findById;
+  const origFind = ActivityLog.find;
+  const origCount = ActivityLog.countDocuments;
+  const capturedFilters = [];
+
+  Admin.findById = () => ({
+    select: () => ({
+      lean: async () => ({
+        _id: adminId,
+        name: 'Audit Admin',
+        email: 'audit-admin@whitecoat.academy',
+        role: 'ADMIN',
+        isActive: true,
+        tokenVersion: 0,
+      }),
+    }),
+    lean: async () => ({
+      _id: adminId,
+      name: 'Audit Admin',
+      email: 'audit-admin@whitecoat.academy',
+      role: 'ADMIN',
+      isActive: true,
+      tokenVersion: 0,
+    }),
+  });
+
+  ActivityLog.find = (filter) => {
+    capturedFilters.push(filter);
+    const chain = {
+      sort: () => chain,
+      skip: () => chain,
+      limit: () => chain,
+      lean: async () => [],
+    };
+    return chain;
+  };
+  ActivityLog.countDocuments = async () => 1;
+
+  try {
+    const courseRes = await simulateRequest({
+      method: 'GET',
+      url: '/api/admin/history?tab=student&type=course_test',
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.strictEqual(courseRes.statusCode, 200);
+
+    const mockRes = await simulateRequest({
+      method: 'GET',
+      url: '/api/admin/history?tab=student&type=grand_mock',
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.strictEqual(mockRes.statusCode, 200);
+
+    assert.strictEqual(capturedFilters.length, 2);
+    const { inspect } = require('node:util');
+    const courseFilterStr = inspect(capturedFilters[0], { depth: null });
+    const grandFilterStr = inspect(capturedFilters[1], { depth: null });
+    assert.ok(courseFilterStr.includes('metadata.courseId'));
+    assert.ok(courseFilterStr.includes('metadata.courseIds.0'));
+    assert.ok(grandFilterStr.includes('grand[-_ ]?mock'));
+  } finally {
+    Admin.findById = origAdminFindById;
+    ActivityLog.find = origFind;
+    ActivityLog.countDocuments = origCount;
+  }
+});
+
+test('Course Test vs Grand Mock classification and TestResult fallback exclude Grand Mock and Unani', async () => {
+  const { _helpers } = require('../controllers/adminHistoryController');
+  const {
+    buildExamSubtypeCondition,
+    classifyExamRecord,
+    queryTestResultHistoryFallback,
+    mergeExamHistoryItems,
+  } = _helpers;
+
+  // 1. Exam record classification
+  assert.strictEqual(
+    classifyExamRecord({ _id: 'e1', title: 'Materia Medica Quiz', testType: 'course_test', courseId: 'CRS-000066' }),
+    'course_test'
+  );
+  assert.strictEqual(
+    classifyExamRecord({ _id: 'e2', title: 'Organon Unit 1', testType: '', courseIds: ['CRS-000067'] }),
+    'course_test'
+  );
+  assert.strictEqual(
+    classifyExamRecord({ _id: 'e3', title: 'All India Grand Mock', testType: 'grand_mock' }),
+    'grand_mock'
+  );
+  assert.strictEqual(
+    classifyExamRecord({ _id: 'e4', title: 'Unani Grand Mock Test 2026', testType: 'grand_mock', courseId: 'unani' }),
+    null
+  );
+
+  // 2. buildExamSubtypeCondition includes multi-course courseIds and excludes Grand Mock inside course_test branch
+  const { inspect } = require('node:util');
+  const courseCondStr = inspect(buildExamSubtypeCondition('course_test'), { depth: null });
+  assert.ok(courseCondStr.includes('metadata.courseIds.0'));
+  assert.ok(courseCondStr.includes('grand|mock|unani'));
+
+  // 3. TestResult fallback query returns Course Tests cleanly for type=course_test without Grand Mock / Unani
+  const fakeExams = [
+    {
+      _id: '507f1f77bcf86cd799439101',
+      title: 'ORGANON MODULE 1 EXAM',
+      testType: 'course_test',
+      courseId: 'CRS-000066',
+      courseIds: ['CRS-000066'],
+      courseName: '',
+      totalMarks: 40,
+    },
+    {
+      _id: '507f1f77bcf86cd799439102',
+      title: 'KPSC Grand Mock Test 1',
+      testType: 'grand_mock',
+      courseId: '',
+      courseIds: [],
+      totalMarks: 200,
+    },
+    {
+      _id: '507f1f77bcf86cd799439103',
+      title: 'Unani Grand Mock Test 2026',
+      testType: 'grand_mock',
+      courseId: 'unani',
+      courseIds: ['unani'],
+      totalMarks: 200,
+    },
+  ];
+  const fakeResults = [
+    {
+      _id: 'tr1',
+      examId: '507f1f77bcf86cd799439101',
+      studentId: '507f1f77bcf86cd799439201',
+      status: 'Completed',
+      score: 32,
+      totalMarks: 40,
+      percentage: 80,
+      attemptNumber: 1,
+      createdAt: new Date('2026-12-01T08:00:00.000Z'),
+      updatedAt: new Date('2026-12-01T08:20:00.000Z'),
+    },
+    {
+      _id: 'tr2',
+      examId: '507f1f77bcf86cd799439102',
+      studentId: '507f1f77bcf86cd799439201',
+      status: 'Completed',
+      score: 150,
+      totalMarks: 200,
+      percentage: 75,
+      attemptNumber: 1,
+      createdAt: new Date('2026-12-01T09:00:00.000Z'),
+      updatedAt: new Date('2026-12-01T09:30:00.000Z'),
+    },
+    {
+      _id: 'tr3',
+      examId: '507f1f77bcf86cd799439103',
+      studentId: '507f1f77bcf86cd799439201',
+      status: 'Completed',
+      score: 120,
+      totalMarks: 200,
+      percentage: 60,
+      attemptNumber: 1,
+      createdAt: new Date('2026-12-01T10:00:00.000Z'),
+      updatedAt: new Date('2026-12-01T10:30:00.000Z'),
+    },
+  ];
+
+  const stubModels = {
+    Exam: {
+      find: () => ({ select: () => ({ lean: async () => fakeExams }) }),
+    },
+    Course: {
+      find: () => ({
+        select: () => ({
+          lean: async () => [
+            { _id: 'c66', courseId: 'CRS-000066', courseTitle: 'Organon Crash Course' },
+          ],
+        }),
+      }),
+    },
+    TestResult: {
+      find: (query) => {
+        const ids = query?.examId?.$in || [];
+        return {
+          sort: () => ({
+            lean: async () => fakeResults.filter((r) => ids.includes(String(r.examId))),
+          }),
+        };
+      },
+    },
+    Student: {
+      find: () => ({
+        select: () => ({
+          lean: async () => [
+            {
+              _id: '507f1f77bcf86cd799439201',
+              userId: '507f1f77bcf86cd799439301',
+              name: 'Dr. Meera',
+              email: 'meera@example.com',
+            },
+          ],
+        }),
+      }),
+    },
+    User: {
+      find: () => ({ select: () => ({ lean: async () => [] }) }),
+    },
+  };
+
+  const courseEntries = await queryTestResultHistoryFallback({
+    subType: 'course_test',
+    sortDir: -1,
+    models: stubModels,
+  });
+  assert.strictEqual(courseEntries.length, 1);
+  assert.strictEqual(courseEntries[0].actorName, 'Dr. Meera');
+  assert.strictEqual(courseEntries[0].metadata.testType, 'course_test');
+  assert.strictEqual(courseEntries[0].metadata.courseId, 'CRS-000066');
+  assert.strictEqual(courseEntries[0].metadata.courseName, 'Organon Crash Course');
+  assert.ok(courseEntries[0].title.includes('Course Test'));
+
+  const grandEntries = await queryTestResultHistoryFallback({
+    subType: 'grand_mock',
+    sortDir: -1,
+    models: stubModels,
+  });
+  assert.strictEqual(grandEntries.length, 1);
+  assert.strictEqual(grandEntries[0].metadata.testType, 'grand_mock');
+  assert.strictEqual(grandEntries[0].metadata.examTitle, 'KPSC Grand Mock Test 1');
+
+  // 4. Deduplication avoids duplicating an attempt already present in ActivityLog
+  const existingLog = serializeHistoryEntry({
+    _id: 'act-existing-1',
+    actorType: 'student',
+    actorId: '507f1f77bcf86cd799439301',
+    actorName: 'Dr. Meera',
+    actorEmail: 'meera@example.com',
+    actionType: 'exam_submitted',
+    category: 'exam',
+    title: 'Course Test submitted',
+    description: 'Submitted',
+    metadata: {
+      examId: '507f1f77bcf86cd799439101',
+      testType: 'course_test',
+      attemptNumber: 1,
+    },
+    timestamp: new Date('2026-12-01T08:20:00.000Z'),
+  });
+  const merged = mergeExamHistoryItems([existingLog], courseEntries, -1);
+  assert.strictEqual(merged.length, 1);
+  assert.strictEqual(merged[0].id, 'act-existing-1');
+});

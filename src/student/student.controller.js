@@ -313,6 +313,48 @@ function normalizeTestType(input) {
   return 'grand_mock';
 }
 
+function buildExamHistoryMetadata(exam, resolved = {}, extra = {}) {
+  const assignedCourseIds = getExamAssignedCourseIds(exam).filter(
+    (cid) => cid && String(cid).trim().toLowerCase() !== 'unani'
+  );
+  const rawTestType = String(exam?.testType || '').trim();
+  const canonicalCourseId = resolved.canonicalCourseId || assignedCourseIds[0] || '';
+  const courseName = resolved.courseName || exam?.courseName || '';
+  const moduleName = resolved.moduleName || exam?.moduleName || '';
+  const hasAcademicCourse =
+    assignedCourseIds.length > 0 ||
+    Boolean(courseName && String(courseName).trim()) ||
+    Boolean(canonicalCourseId);
+
+  const rawLower = rawTestType.toLowerCase();
+  const isExplicitGrandMock =
+    rawLower === 'grand_mock' || rawLower === 'grand mock' || rawLower.includes('grand');
+  let normalizedType = rawTestType ? normalizeTestType(rawTestType) : '';
+  if (!normalizedType || (!isExplicitGrandMock && hasAcademicCourse)) {
+    normalizedType = hasAcademicCourse ? 'course_test' : (normalizedType || 'grand_mock');
+  }
+  const isCourseTest = normalizedType === 'course_test';
+
+  return {
+    normalizedType,
+    isCourseTest,
+    courseName,
+    moduleName,
+    metadata: {
+      examId: exam?._id ? String(exam._id) : '',
+      examTitle: exam?.title || '',
+      testType: normalizedType,
+      examType: isCourseTest ? 'Course Test' : 'Grand Mock Test',
+      ...(canonicalCourseId ? { courseId: String(canonicalCourseId) } : {}),
+      ...(assignedCourseIds.length > 0 ? { courseIds: assignedCourseIds.map(String) } : {}),
+      ...(courseName ? { courseName: String(courseName) } : {}),
+      ...(exam?.moduleId ? { moduleId: String(exam.moduleId) } : {}),
+      ...(moduleName ? { moduleName: String(moduleName) } : {}),
+      ...extra,
+    },
+  };
+}
+
 function isPublishedForStudents(exam) {
   const status = exam?.status === undefined || exam?.status === null || String(exam.status).trim() === ''
     ? 'published'
@@ -791,24 +833,23 @@ async function startExam(req, res) {
 
     try {
       const { logStudentEvent } = require('../../services/activityLogService');
-      const actorId = studentId || req.user?.studentId || req.user?.id || null;
+      const actorId = req.user?.studentId || req.user?.id || null;
+      const historyInfo = buildExamHistoryMetadata(
+        exam,
+        { courseName, moduleName, canonicalCourseId },
+        { attemptNumber: currentAttemptNumber }
+      );
       void logStudentEvent(req, {
         actorId: actorId ? String(actorId) : null,
         actorName: req.user?.name || req.user?.email || '',
         actorEmail: req.user?.email || '',
         actionType: 'exam_started',
         category: 'exam',
-        title: 'Exam started',
-        description: `Started "${exam.title || 'Mock Exam'}"${courseName ? ` (${courseName})` : ''} — Attempt #${currentAttemptNumber}`,
+        title: historyInfo.isCourseTest ? 'Course Test started' : 'Grand Mock Test started',
+        description: `Started "${exam.title || 'Mock Exam'}"${historyInfo.courseName ? ` (${historyInfo.courseName})` : ''} — Attempt #${currentAttemptNumber}`,
         dedupeWindowMs: 30000,
         dedupeKey: `${String(exam._id)}:${currentAttemptNumber}`,
-        metadata: {
-          examId: String(exam._id),
-          examTitle: exam.title || '',
-          testType: exam.testType || '',
-          courseName: courseName || '',
-          attemptNumber: currentAttemptNumber,
-        },
+        metadata: historyInfo.metadata,
       });
     } catch (_) {}
 
@@ -1161,23 +1202,26 @@ async function submitExam(req, res) {
     try {
       const { logStudentEvent } = require('../../services/activityLogService');
       const actorId = studentId || req.user?.studentId || req.user?.id || null;
+      const resolvedCourse = await resolveCourseAndModuleNames(exam);
+      const historyInfo = buildExamHistoryMetadata(
+        exam,
+        resolvedCourse,
+        {
+          score: finalScore,
+          totalMarks,
+          percentage,
+          attemptNumber: testResult.attemptNumber || studentTotalAttempts,
+        }
+      );
       void logStudentEvent(req, {
         actorId: actorId ? String(actorId) : null,
         actorName: req.user?.name || req.user?.email || '',
         actorEmail: req.user?.email || '',
         actionType: 'exam_submitted',
         category: 'exam',
-        title: 'Exam submitted',
-        description: `Submitted "${exam.title || 'Mock Exam'}" — Score: ${finalScore}/${totalMarks} (${percentage}%)`,
-        metadata: {
-          examId: String(exam._id),
-          examTitle: exam.title || '',
-          testType: exam.testType || '',
-          score: finalScore,
-          totalMarks,
-          percentage,
-          attemptNumber: testResult.attemptNumber || studentTotalAttempts,
-        },
+        title: historyInfo.isCourseTest ? 'Course Test submitted' : 'Grand Mock Test submitted',
+        description: `Submitted "${exam.title || 'Mock Exam'}"${historyInfo.courseName ? ` (${historyInfo.courseName})` : ''} — Score: ${finalScore}/${totalMarks} (${percentage}%)`,
+        metadata: historyInfo.metadata,
       });
     } catch (_) {}
 
