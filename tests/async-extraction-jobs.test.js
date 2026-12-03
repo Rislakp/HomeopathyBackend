@@ -156,6 +156,26 @@ test('Async extraction job flow: 202 Accepted, polling completion, provenance, a
       headers: { Authorization: `Bearer ${ownerToken}` },
     });
     assert.equal(missingRes.status, 404);
+
+    // Issue 2 regression: needsReview question with incomplete options is preserved and summary counts match
+    const partialTxt = [
+      '1. Complete question?\nA) Opt 1\nB) Opt 2\nC) Opt 3\nD) Opt 4\nAnswer: A',
+      '2. Incomplete option question?\nA) Only one option',
+    ].join('\n\n');
+    const partialForm = new FormData();
+    partialForm.append('file', new Blob([partialTxt], { type: 'text/plain' }), 'partial-review.txt');
+    const partialRes = await fetch(`http://127.0.0.1:${port}/api/exams/extract-mcqs?useAi=false`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}` },
+      body: partialForm,
+    });
+    assert.equal(partialRes.status, 200);
+    const partialBody = await partialRes.json();
+    assert.equal(partialBody.questions.length, 2);
+    assert.equal(partialBody.extractionSummary.totalExtracted, 2);
+    assert.equal(partialBody.extractionSummary.needsReviewCount, 1);
+    assert.equal(partialBody.questions[1].needsReview, true);
+    assert.equal(partialBody.questions[1].approved, false);
   } finally {
     User.findById = origFindById;
     ExtractionSession.create = origSessionCreate;

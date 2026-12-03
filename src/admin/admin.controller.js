@@ -131,13 +131,20 @@ async function extractMCQs(req, res) {
     const useAi = req.body?.useAi !== 'false' && req.query?.useAi !== 'false';
     const result = await extractQuestionsFromPaper(effectiveFile, { useAi });
     const validExtracted = (result.questions || []).filter((q) => {
+      if (!q || typeof q !== 'object') return false;
+      const text = (q.questionText || '').trim();
+      const opts = q.options && typeof q.options === 'object' ? Object.values(q.options) : [];
+      const nonEmptyOpts = opts.filter((v) => typeof v === 'string' && v.trim().length > 0);
+      return text.length > 0 || q.questionData != null || nonEmptyOpts.length > 0;
+    });
+    const hasAnyUsableQuestion = validExtracted.some((q) => {
       const text = (q?.questionText || '').trim();
       const opts = q?.options && typeof q.options === 'object' ? Object.values(q.options) : [];
       const nonEmptyOpts = opts.filter((v) => typeof v === 'string' && v.trim().length > 0);
       return text.length > 0 && nonEmptyOpts.length >= 2;
     });
 
-    if (validExtracted.length === 0) {
+    if (validExtracted.length === 0 || !hasAnyUsableQuestion) {
       return res.status(422).json({
         success: false,
         message: 'No valid MCQs could be extracted from the uploaded file. Please ensure the file contains readable questions and options.',
