@@ -351,7 +351,9 @@ async function extractMCQs(req, res) {
     ExtractionLock,
   });
   if (!lockRes.acquired) {
-    res.set('Retry-After', String(lockRes.retryAfterSeconds || 10));
+    if (typeof res.set === 'function') {
+      res.set('Retry-After', String(lockRes.retryAfterSeconds || 10));
+    }
     return res.status(lockRes.statusCode || 429).json({
       success: false,
       message: lockRes.error || "An MCQ extraction is already processing. Please wait a few seconds and try again.",
@@ -368,7 +370,9 @@ async function extractMCQs(req, res) {
   if (lastRun && (now - lastRun) < 10000) {
     heartbeat.stop();
     await releaseClusterExtractionLock({ holderId: lockHolderId, ExtractionLock });
-    res.set('Retry-After', '10');
+    if (typeof res.set === 'function') {
+      res.set('Retry-After', '10');
+    }
     return res.status(429).json({
       success: false,
       message: "Duplicate extraction detected. Please wait a moment before re-uploading the same file.",

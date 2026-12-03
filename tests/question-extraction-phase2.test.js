@@ -558,7 +558,31 @@ test('Phase 2: structured MCQ parser preserves all statement types and exact wor
   assert.match(clinical.questionData.caseDescription, /32-year-old woman/);
 });
 
-test('Phase 2: HTTP extractMCQs endpoints support DOCX, XLSX, and reject invalid extensions', async () => {
+test('Phase 2: HTTP extractMCQs endpoints support DOCX, XLSX, and reject invalid extensions', async (t) => {
+  const ExtractionLock = require('../models/ExtractionLock');
+  const origFindAndUpdate = ExtractionLock.findOneAndUpdate;
+  const origUpdateOne = ExtractionLock.updateOne;
+  let lockDoc = null;
+  ExtractionLock.findOneAndUpdate = async (filter, update) => {
+    const now = new Date();
+    if (lockDoc && lockDoc.holderId && lockDoc.leaseExpiresAt > now) {
+      const err = new Error('E11000');
+      err.code = 11000;
+      throw err;
+    }
+    lockDoc = { ...update.$set };
+    return { ...lockDoc };
+  };
+  ExtractionLock.updateOne = async (filter, update) => {
+    if (!lockDoc || lockDoc.holderId !== filter.holderId) return { matchedCount: 0, modifiedCount: 0 };
+    Object.assign(lockDoc, update.$set);
+    return { matchedCount: 1, modifiedCount: 1 };
+  };
+  t.after(() => {
+    ExtractionLock.findOneAndUpdate = origFindAndUpdate;
+    ExtractionLock.updateOne = origUpdateOne;
+  });
+
   const wb = xlsx.utils.book_new();
   const ws = xlsx.utils.aoa_to_sheet([
     ['Question', 'OptionA', 'OptionB', 'OptionC', 'OptionD', 'CorrectOption'],

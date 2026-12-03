@@ -1321,26 +1321,61 @@ async function preprocessImageForOcr(buffer) {
  */
 async function extractQuestionsFromUnifiedStream(stream, { totalPages = 1 } = {}) {
   const imageItems = stream.filter((it) => it.kind === 'image');
-  let ocrWorker = null;
   const ocrResults = new Map();
 
   if (imageItems.length > 0) {
-    ocrWorker = await createOfflineAwareOcrWorker();
-    try {
-      for (const item of imageItems) {
+    const crypto = require('node:crypto');
+    const ocrCacheByHash = new Map();
+    const pendingByHash = new Map();
+    const poolSize = Math.min(3, imageItems.length);
+    const workers = await Promise.all(
+      Array.from({ length: poolSize }, () => createOfflineAwareOcrWorker())
+    );
+    let nextIdx = 0;
+
+    const runWorker = async (worker) => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= imageItems.length) break;
+        const item = imageItems[idx];
         try {
-          const prepped = await preprocessImageForOcr(item.image.buffer);
-          const { data } = await ocrWorker.recognize(prepped);
-          ocrResults.set(item, {
-            text: (data?.text || '').trim(),
-            confidence: typeof data?.confidence === 'number' ? data.confidence : 0,
-          });
+          const buf = item.image?.buffer;
+          const hash = buf ? crypto.createHash('sha1').update(buf).digest('hex') : null;
+          if (hash && ocrCacheByHash.has(hash)) {
+            ocrResults.set(item, ocrCacheByHash.get(hash));
+            continue;
+          }
+          if (hash && pendingByHash.has(hash)) {
+            const res = await pendingByHash.get(hash);
+            ocrResults.set(item, res);
+            continue;
+          }
+
+          const promise = (async () => {
+            const prepped = await preprocessImageForOcr(buf);
+            const { data } = await worker.recognize(prepped);
+            return {
+              text: (data?.text || '').trim(),
+              confidence: typeof data?.confidence === 'number' ? data.confidence : 0,
+            };
+          })();
+          if (hash) pendingByHash.set(hash, promise);
+          const res = await promise;
+          if (hash) {
+            ocrCacheByHash.set(hash, res);
+            pendingByHash.delete(hash);
+          }
+          ocrResults.set(item, res);
         } catch (err) {
           ocrResults.set(item, { text: '', confidence: 0, error: err.message });
         }
       }
+    };
+
+    try {
+      await Promise.all(workers.map((w) => runWorker(w)));
     } finally {
-      await ocrWorker.terminate();
+      await Promise.all(workers.map((w) => w.terminate().catch(() => {})));
     }
   }
 
