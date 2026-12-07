@@ -711,14 +711,14 @@ function formatOptionSequence(raw, { isSequenceContext = false } = {}) {
   const trimmed = raw.trim();
   if (!trimmed) return trimmed;
 
-  // Reject anything containing digits, lowercase letters, or punctuation other than comma/spaces
-  if (!/^[A-Z,\s]+$/.test(trimmed)) {
+  // Reject anything containing digits, lowercase letters, or unexpected punctuation
+  if (!/^[A-Z,.;\-\s]+$/.test(trimmed)) {
     return trimmed;
   }
 
-  const hasSeparator = /[,\s]/.test(trimmed);
+  const hasSeparator = /[,.;\-\s]/.test(trimmed);
   if (hasSeparator) {
-    const tokens = trimmed.split(/[,\s]+/).filter(Boolean);
+    const tokens = trimmed.split(/[,.;\-\s]+/).filter(Boolean);
     if (tokens.length === 0) return trimmed;
 
     // Expand tokens: either all single letters (e.g. "D,C,B A", "A B C D")
@@ -765,7 +765,7 @@ function formatOptionSequence(raw, { isSequenceContext = false } = {}) {
 function normalizeOptionsSequences(options, { questionType = null } = {}) {
   if (!options || typeof options !== 'object') return options;
   const values = ['A', 'B', 'C', 'D'].map((k) => String(options[k] || '').trim());
-  const sepSeqCount = values.filter((v) => /^[A-Z](?:[,\s]+[A-Z]){1,5}$/.test(v) || /^[A-F](?:[,\s]+[A-F]+){1,4}$/.test(v)).length;
+  const sepSeqCount = values.filter((v) => /^[A-Z](?:[,.;\-\s]+[A-Z]){1,5}$/.test(v) || /^[A-F]+(?:[,.;\-\s]+[A-F]+){1,5}$/.test(v)).length;
   const compactPermCount = values.filter((v) => /^[ABCD]{4}$/.test(v) && new Set(v.split('')).size === 4).length;
   const isSequenceContext = sepSeqCount >= 1 || compactPermCount >= 2 || questionType === 'multiple_statement' || questionType === 'match_list';
 

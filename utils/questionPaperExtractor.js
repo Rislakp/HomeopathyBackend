@@ -1321,7 +1321,7 @@ async function preprocessImageForOcr(buffer) {
  * OCRs embedded content images and stitches stream items across page boundaries
  * (e.g., Question ID at bottom of Page N + question image + Correct Answer at top of Page N+1).
  */
-async function extractQuestionsFromUnifiedStream(stream, { totalPages = 1 } = {}) {
+async function extractQuestionsFromUnifiedStream(stream, { totalPages = 1, onProgress = null } = {}) {
   const imageItems = stream.filter((it) => it.kind === 'image');
   const ocrResults = new Map();
 
@@ -1330,10 +1330,14 @@ async function extractQuestionsFromUnifiedStream(stream, { totalPages = 1 } = {}
     const ocrCacheByHash = new Map();
     const pendingByHash = new Map();
     const poolSize = Math.min(3, imageItems.length);
+    if (typeof onProgress === 'function') {
+      onProgress({ stage: 'ocr', percent: 20, message: `Processing images (0/${imageItems.length})...` });
+    }
     const workers = await Promise.all(
       Array.from({ length: poolSize }, () => createOfflineAwareOcrWorker())
     );
     let nextIdx = 0;
+    let completedCount = 0;
 
     const runWorker = async (worker) => {
       while (true) {
@@ -1345,31 +1349,38 @@ async function extractQuestionsFromUnifiedStream(stream, { totalPages = 1 } = {}
           const hash = buf ? crypto.createHash('sha1').update(buf).digest('hex') : null;
           if (hash && ocrCacheByHash.has(hash)) {
             ocrResults.set(item, ocrCacheByHash.get(hash));
-            continue;
-          }
-          if (hash && pendingByHash.has(hash)) {
+          } else if (hash && pendingByHash.has(hash)) {
             const res = await pendingByHash.get(hash);
             ocrResults.set(item, res);
-            continue;
+          } else {
+            const promise = (async () => {
+              const prepped = await preprocessImageForOcr(buf);
+              const { data } = await worker.recognize(prepped);
+              return {
+                text: (data?.text || '').trim(),
+                confidence: typeof data?.confidence === 'number' ? data.confidence : 0,
+              };
+            })();
+            if (hash) pendingByHash.set(hash, promise);
+            const res = await promise;
+            if (hash) {
+              ocrCacheByHash.set(hash, res);
+              pendingByHash.delete(hash);
+            }
+            ocrResults.set(item, res);
           }
-
-          const promise = (async () => {
-            const prepped = await preprocessImageForOcr(buf);
-            const { data } = await worker.recognize(prepped);
-            return {
-              text: (data?.text || '').trim(),
-              confidence: typeof data?.confidence === 'number' ? data.confidence : 0,
-            };
-          })();
-          if (hash) pendingByHash.set(hash, promise);
-          const res = await promise;
-          if (hash) {
-            ocrCacheByHash.set(hash, res);
-            pendingByHash.delete(hash);
-          }
-          ocrResults.set(item, res);
         } catch (err) {
           ocrResults.set(item, { text: '', confidence: 0, error: err.message });
+        } finally {
+          completedCount++;
+          if (typeof onProgress === 'function') {
+            const pct = 20 + Math.floor((completedCount / imageItems.length) * 60);
+            onProgress({
+              stage: 'ocr',
+              percent: pct,
+              message: `Processing images (${completedCount}/${imageItems.length})...`,
+            });
+          }
         }
       }
     };
@@ -1379,6 +1390,9 @@ async function extractQuestionsFromUnifiedStream(stream, { totalPages = 1 } = {}
     } finally {
       await Promise.all(workers.map((w) => w.terminate().catch(() => {})));
     }
+  }
+  if (typeof onProgress === 'function') {
+    onProgress({ stage: 'parsing', percent: 85, message: 'Extracting and classifying questions...' });
   }
 
   // Group chronological stream items into coherent question regions
@@ -1940,6 +1954,9 @@ function normalizePlainTextInput(rawText) {
 
   // 5. PDF (Digital, Hybrid Text+Image, or Scanned)
   if (fileName.endsWith('.pdf')) {
+    if (typeof options.onProgress === 'function') {
+      options.onProgress({ stage: 'pdf_parsing', percent: 10, message: 'Reading PDF pages...' });
+    }
     const inspected = await inspectPdfPages(buffer, { maxPages: options.maxPages || null });
     const { stream, ignoredNoiseCount } = buildUnifiedDocumentStream(inspected.pages);
 
@@ -1968,7 +1985,10 @@ function normalizePlainTextInput(rawText) {
     }
 
     if (!questions || questions.length === 0) {
-      questions = await extractQuestionsFromUnifiedStream(stream, { totalPages: inspected.pages.length });
+      questions = await extractQuestionsFromUnifiedStream(stream, {
+        totalPages: inspected.pages.length,
+        onProgress: options.onProgress,
+      });
     }
 
     if (questions.length === 0) {

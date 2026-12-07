@@ -72,6 +72,7 @@ test('Async extraction job flow: 202 Accepted, polling completion, provenance, a
   };
 
   const jobs = new Map();
+  const progressHistory = [];
   let currentRole = 'admin';
   let currentId = 'admin-owner';
 
@@ -90,12 +91,14 @@ test('Async extraction job flow: 202 Accepted, polling completion, provenance, a
   ExtractionJob.create = async (doc) => {
     const stored = { ...doc };
     jobs.set(doc.jobId, stored);
+    if (doc.progress) progressHistory.push({ ...doc.progress });
     return stored;
   };
   ExtractionJob.updateOne = async (filter, update) => {
     const job = jobs.get(filter.jobId);
     if (!job) return { matchedCount: 0 };
     Object.assign(job, update.$set);
+    if (update.$set?.progress) progressHistory.push({ ...update.$set.progress });
     return { matchedCount: 1 };
   };
   ExtractionJob.findOne = (filter) => ({
@@ -140,6 +143,10 @@ test('Async extraction job flow: 202 Accepted, polling completion, provenance, a
       if (jobBody.status === 'completed' || jobBody.status === 'failed') break;
     }
     assert.equal(jobBody.status, 'completed');
+    assert.equal(jobBody.progress.percent, 100);
+    for (let i = 1; i < progressHistory.length; i++) {
+      assert.ok(progressHistory[i].percent >= progressHistory[i - 1].percent);
+    }
     assert.equal(jobBody.questions.length, 1);
     assert.ok(jobBody.extractionSessionId);
     assert.equal(jobBody.questions[0].extractionSessionId, jobBody.extractionSessionId);

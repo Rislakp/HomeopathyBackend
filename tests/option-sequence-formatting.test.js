@@ -12,6 +12,15 @@ test('formatOptionSequence normalizes sequence patterns and preserves normal tex
   assert.equal(formatOptionSequence('ABDC'), 'A, B, D, C');
   assert.equal(formatOptionSequence('C,ABD'), 'C, A, B, D');
   assert.equal(formatOptionSequence('A B C D'), 'A, B, C, D');
+  assert.equal(formatOptionSequence('D,E;A;B,C'), 'D, E, A, B, C');
+  assert.equal(formatOptionSequence('AB,C,D.E'), 'A, B, C, D, E');
+  assert.equal(formatOptionSequence('A.B.C.D'), 'A, B, C, D');
+  assert.equal(formatOptionSequence('A;B;C;D'), 'A, B, C, D');
+  assert.equal(formatOptionSequence('E, D, C, B, A'), 'E, D, C, B, A');
+  assert.equal(formatOptionSequence('DNA'), 'DNA');
+  assert.equal(formatOptionSequence('USA'), 'USA');
+  assert.equal(formatOptionSequence('HTML'), 'HTML');
+  assert.equal(formatOptionSequence('Vitamin D'), 'Vitamin D');
   assert.equal(formatOptionSequence('Kerala'), 'Kerala');
   assert.equal(formatOptionSequence('Answer A'), 'Answer A');
   assert.equal(formatOptionSequence('AB'), 'AB');

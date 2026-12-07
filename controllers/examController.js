@@ -408,8 +408,8 @@ async function extractMCQs(req, res) {
     const ASYNC_EXTRACTION_THRESHOLD_BYTES = 2 * 1024 * 1024;
     const shouldRunAsync = forceAsync || (Number(file.size || file.buffer?.length || 0) > ASYNC_EXTRACTION_THRESHOLD_BYTES);
 
-    const runExtractionAndProvenance = async () => {
-      const result = await extractQuestionsFromPaper(effectiveFile, { useAi });
+    const runExtractionAndProvenance = async (onProgress = null) => {
+      const result = await extractQuestionsFromPaper(effectiveFile, { useAi, onProgress });
       const validExtracted = (result.questions || []).filter((q) => {
         if (!q || typeof q !== 'object') return false;
         const text = (q.questionText || '').trim();
@@ -434,6 +434,9 @@ async function extractMCQs(req, res) {
         const err = new Error('Extraction aborted because the cluster lock lease was lost.');
         err.statusCode = 409;
         throw err;
+      }
+      if (typeof onProgress === 'function') {
+        onProgress({ stage: 'validating', percent: 92, message: 'Validating questions and creating session...' });
       }
       const provenance = await createExtractionProvenanceSession({
         questions: validExtracted,
@@ -465,12 +468,33 @@ async function extractMCQs(req, res) {
 
       handedOffToAsync = true;
       setImmediate(async () => {
+        let lastPercent = 5;
+        let lastStage = 'queued';
+        let lastWriteAt = 0;
+        const reportJobProgress = ({ stage, percent, message }) => {
+          const safePct = Math.max(lastPercent, Math.min(99, Number(percent) || lastPercent));
+          const nowTs = Date.now();
+          if (stage === lastStage && (safePct - lastPercent) < 5 && (nowTs - lastWriteAt) < 800) {
+            return;
+          }
+          lastPercent = safePct;
+          lastStage = stage;
+          lastWriteAt = nowTs;
+          void ExtractionJob.updateOne(
+            { jobId },
+            { $set: { status: 'processing', progress: { stage, percent: safePct, message } } }
+          ).catch(() => { });
+        };
+
         try {
           await ExtractionJob.updateOne(
             { jobId },
-            { $set: { status: 'processing', progress: { stage: 'extracting', percent: 25, message: 'Extracting questions and structured content...' } } }
+            { $set: { status: 'processing', progress: { stage: 'pdf_parsing', percent: 10, message: 'Reading document...' } } }
           ).catch(() => { });
-          const { provenance, result } = await runExtractionAndProvenance();
+          lastPercent = 10;
+          lastStage = 'pdf_parsing';
+          lastWriteAt = Date.now();
+          const { provenance, result } = await runExtractionAndProvenance(reportJobProgress);
           await ExtractionJob.updateOne(
             { jobId },
             {
