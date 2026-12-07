@@ -706,6 +706,78 @@ function normalizeQuestionReviewMetadata(q, index) {
  * Validates and sanitizes a single question across standard & advanced Homeopathy MCQ formats.
  * Preserves 100% backward compatibility for standard MCQs.
  */
+function formatOptionSequence(raw, { isSequenceContext = false } = {}) {
+  if (typeof raw !== 'string') return raw;
+  const trimmed = raw.trim();
+  if (!trimmed) return trimmed;
+
+  // Reject anything containing digits, lowercase letters, or punctuation other than comma/spaces
+  if (!/^[A-Z,\s]+$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  const hasSeparator = /[,\s]/.test(trimmed);
+  if (hasSeparator) {
+    const tokens = trimmed.split(/[,\s]+/).filter(Boolean);
+    if (tokens.length === 0) return trimmed;
+
+    // Expand tokens: either all single letters (e.g. "D,C,B A", "A B C D")
+    // or mixed compact/single tokens where all letters are in A-F (e.g. "C,ABD")
+    const expanded = [];
+    for (const tok of tokens) {
+      if (tok.length === 1) {
+        expanded.push(tok);
+      } else if (tok.length <= 5 && /^[A-F]+$/.test(tok)) {
+        expanded.push(...tok.split(''));
+      } else {
+        return trimmed;
+      }
+    }
+
+    if (expanded.length < 2 || expanded.length > 6) return trimmed;
+    if (new Set(expanded).size !== expanded.length) return trimmed;
+    if (!isSequenceContext && expanded.length === 2 && !expanded.every((c) => 'ABCDEF'.includes(c))) {
+      return trimmed;
+    }
+    return expanded.join(', ');
+  }
+
+  // Compact representation without separators (e.g. "ABCD", "ABDC")
+  if (!/^[A-Z]{2,6}$/.test(trimmed)) return trimmed;
+  const chars = trimmed.split('');
+  if (new Set(chars).size !== chars.length) return trimmed;
+
+  if (chars.length === 2) {
+    // Ambiguous 2-letter string like "AB": normalize only when sequence context is established
+    return (isSequenceContext && /^[A-F]{2}$/.test(trimmed)) ? chars.join(', ') : trimmed;
+  }
+
+  // 3-6 unique uppercase letters: normalize if sequence context OR permutation of option labels A-D / A-E
+  const isOptionLabelPerm =
+    (chars.length === 4 && chars.every((c) => 'ABCD'.includes(c))) ||
+    (chars.length === 5 && chars.every((c) => 'ABCDE'.includes(c)));
+  if (isSequenceContext || isOptionLabelPerm) {
+    return chars.join(', ');
+  }
+  return trimmed;
+}
+
+function normalizeOptionsSequences(options, { questionType = null } = {}) {
+  if (!options || typeof options !== 'object') return options;
+  const values = ['A', 'B', 'C', 'D'].map((k) => String(options[k] || '').trim());
+  const sepSeqCount = values.filter((v) => /^[A-Z](?:[,\s]+[A-Z]){1,5}$/.test(v) || /^[A-F](?:[,\s]+[A-F]+){1,4}$/.test(v)).length;
+  const compactPermCount = values.filter((v) => /^[ABCD]{4}$/.test(v) && new Set(v.split('')).size === 4).length;
+  const isSequenceContext = sepSeqCount >= 1 || compactPermCount >= 2 || questionType === 'multiple_statement' || questionType === 'match_list';
+
+  const normalized = { ...options };
+  for (const k of ['A', 'B', 'C', 'D']) {
+    if (typeof normalized[k] === 'string') {
+      normalized[k] = formatOptionSequence(normalized[k], { isSequenceContext });
+    }
+  }
+  return normalized;
+}
+
 function validateAndSanitizeQuestion(q, index = 0) {
   if (!q || typeof q !== 'object') {
     return { valid: false, error: `Question at index ${index} must be an object.` };
@@ -806,6 +878,7 @@ function validateAndSanitizeQuestion(q, index = 0) {
     }
     sanitizedOptions[opt] = String(val).trim();
   }
+  Object.assign(sanitizedOptions, normalizeOptionsSequences(sanitizedOptions, { questionType }));
 
   const rawCorrect = q.correctOption !== undefined ? q.correctOption : q.correctAnswer;
   const normalizedCorrect = rawCorrect ? String(rawCorrect).trim().toUpperCase() : '';
@@ -1611,6 +1684,8 @@ module.exports = {
   mergeExamQuestionsWithExisting,
   applyValidatedQuestionToSubDoc,
   validateAndSanitizeQuestion,
+  formatOptionSequence,
+  normalizeOptionsSequences,
   getQuestionImageUrls,
   signQuestionMediaLinks,
   formatStructuredPromptLines,

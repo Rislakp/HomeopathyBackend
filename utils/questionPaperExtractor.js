@@ -9,7 +9,7 @@ const xlsx = require('xlsx');
 const { GoogleGenAI } = require('@google/genai');
 
 const { extractDocxContent } = require('./docxExtractor');
-const { QUESTION_TYPES, normalizeQuestionType } = require('./examQuestionFormats');
+const { QUESTION_TYPES, normalizeQuestionType, normalizeOptionsSequences } = require('./examQuestionFormats');
 
 const DEFAULT_TESSERACT_CACHE_DIR = path.join(os.tmpdir(), 'wca-tesseract-cache');
 
@@ -1002,6 +1002,8 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
   }
 
   const parsedAns = parseExplicitCorrectAnswer(explicitAnswerText, optionStyle);
+  Object.assign(options, normalizeOptionsSequences(options, { questionType: parsed.questionType }));
+
   const extraReasons = [...(baseMeta.reviewReasons || []), ...ocrRecoveredReasons];
   const extraUncertain = [...(baseMeta.uncertainFields || []), ...ocrRecoveredFields];
   if (parsed.ambiguousStructure) {
