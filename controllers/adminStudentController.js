@@ -1271,9 +1271,16 @@ async function deleteAdminStudent(req, res) {
     }
 
     // 4. Permanent deletion from User collection if it's a student account
+    const studentEmail = (studentDoc?.email || userDoc?.email || '').trim().toLowerCase();
     if (userDocId) {
       await User.findOneAndDelete({ _id: userDocId, role: 'student' });
     }
+    if (studentEmail) {
+      await User.deleteMany({ email: studentEmail, role: 'student' });
+    }
+
+    const { invalidateUserAuthCache } = require('../middleware/rbac');
+    invalidateUserAuthCache([studentDocId, userDocId, studentObjectId, id]);
 
     // 5. Cleanup related test history / submissions
     const deleteConditions = [];

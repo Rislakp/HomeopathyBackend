@@ -652,6 +652,20 @@ const universalLogin = async (req, res) => {
       const status = studentDoc ? studentDoc.status : user.status;
       
       // Block rejected
+      if (Student && !studentDocForResponse) {
+        return res.status(401).json({
+          success: false,
+          code: 'ACCOUNT_REMOVED',
+          message: 'Your student account has been removed. Please contact support.',
+        });
+      }
+      if (user.isDeleted === true || studentDocForResponse?.isDeleted === true || user.isActive === false || studentDocForResponse?.isActive === false || accountStatus === 'Suspended') {
+        return res.status(403).json({
+          success: false,
+          code: 'ACCOUNT_REMOVED',
+          message: 'Your account has been removed or deactivated. You cannot log in.',
+        });
+      }
       if (accountStatus === 'Rejected' || status === 'Inactive') {
         return res.status(403).json({
           success: false,
@@ -779,8 +793,22 @@ const studentLogin = async (req, res) => {
     // -----------------------------
     // ENFORCE STUDENT APPROVAL RULE
     // -----------------------------
+    if (Student && !studentDocFound) {
+      return res.status(401).json({
+        success: false,
+        code: 'ACCOUNT_REMOVED',
+        message: 'Your student account has been removed. Please contact support.',
+      });
+    }
     const accountStatus = studentDocFound ? studentDocFound.accountStatus : user.accountStatus;
     const status = studentDocFound ? studentDocFound.status : user.status;
+    if (user.isDeleted === true || studentDocFound?.isDeleted === true || user.isActive === false || studentDocFound?.isActive === false || accountStatus === 'Suspended') {
+      return res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_REMOVED',
+        message: 'Your account has been removed or deactivated. You cannot log in.',
+      });
+    }
     
     // Block rejected
     if (accountStatus === 'Rejected' || status === 'Inactive') {
@@ -1411,8 +1439,22 @@ const refreshTokenHandler = async (req, res) => {
         });
       }
 
+      if (Student && !studentDoc) {
+        return res.status(401).json({
+          success: false,
+          code: 'ACCOUNT_REMOVED',
+          message: 'Your student account has been removed. Session ended.',
+        });
+      }
       const accountStatus = studentDoc ? studentDoc.accountStatus : targetUser.accountStatus;
       const status = studentDoc ? studentDoc.status : targetUser.status;
+      if (targetUser.isDeleted === true || studentDoc?.isDeleted === true || targetUser.isActive === false || studentDoc?.isActive === false || accountStatus === 'Suspended') {
+        return res.status(403).json({
+          success: false,
+          code: 'ACCOUNT_REMOVED',
+          message: 'Your account has been removed or deactivated. Session ended.',
+        });
+      }
 
       // Block rejected or inactive
       if (accountStatus === 'Rejected' || status === 'Inactive') {
