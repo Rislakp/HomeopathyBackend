@@ -88,7 +88,7 @@ const requireAuth = async (req, res, next) => {
     // ------------------------------------------------------------------
     // 1. Primary User collection lookup (.lean() for speed)
     // ------------------------------------------------------------------
-    let foundUser = await User.findById(userId).select('_id email name role courseId courseRef course preferredCourse courseIds tokenVersion isActive isDeleted accountStatus status').lean();
+    let foundUser = await User.findById(userId).select('_id email name role courseId courseRef course preferredCourse courseIds tokenVersion').lean();
     let normalizedRole = null;
     let modelName = 'User';
 
@@ -115,7 +115,7 @@ const requireAuth = async (req, res, next) => {
     // 3. Fallback: Student collection
     // ------------------------------------------------------------------
     if (!foundUser && Student) {
-      const studentDoc = await Student.findById(userId).select('_id email name role courseId courseRef course courseIds accountStatus status isActive isDeleted').lean();
+      const studentDoc = await Student.findById(userId).select('_id email name role courseId courseRef course courseIds').lean();
       if (studentDoc) {
         foundUser = studentDoc;
         modelName = 'Student';
@@ -123,11 +123,10 @@ const requireAuth = async (req, res, next) => {
       }
     }
 
-    if (!foundUser || foundUser.isDeleted === true) {
+    if (!foundUser) {
       return res.status(401).json({
         success: false,
-        code: 'ACCOUNT_REMOVED',
-        message: 'User associated with this token no longer exists or has been removed.',
+        message: 'User associated with this token no longer exists.',
       });
     }
 
@@ -141,31 +140,7 @@ const requireAuth = async (req, res, next) => {
             { userId: foundUser._id },
             { email: foundUser.email ? foundUser.email.toLowerCase() : '' },
           ],
-        }).select('_id userId email name courseId courseRef course courseIds accountStatus status isActive isDeleted').lean();
-      }
-
-      if (!studentDoc || studentDoc.isDeleted === true) {
-        return res.status(401).json({
-          success: false,
-          code: 'ACCOUNT_REMOVED',
-          message: 'Your student account has been removed. Please contact support.',
-        });
-      }
-
-      const accStatus = studentDoc.accountStatus || foundUser.accountStatus;
-      const statusVal = studentDoc.status || foundUser.status;
-      if (
-        studentDoc.isActive === false ||
-        foundUser.isActive === false ||
-        statusVal === 'Inactive' ||
-        accStatus === 'Rejected' ||
-        accStatus === 'Suspended'
-      ) {
-        return res.status(403).json({
-          success: false,
-          code: 'ACCOUNT_REMOVED',
-          message: 'Your student account is inactive or has been removed.',
-        });
+        }).select('_id userId email name courseId courseRef course courseIds accountStatus status').lean();
       }
     }
 
@@ -215,35 +190,11 @@ const requireAuth = async (req, res, next) => {
   }
 };
 
-const invalidateUserAuthCache = (ids = []) => {
-  try {
-    const memoryCache = require('../utils/cache');
-    for (const rawId of ids) {
-      if (!rawId) continue;
-      const key = `user_auth_${String(rawId).trim()}`;
-      if (typeof memoryCache.del === 'function') {
-        memoryCache.del(key);
-      } else if (typeof memoryCache.delete === 'function') {
-        memoryCache.delete(key);
-      }
-    }
-  } catch (_) {}
-};
-
 const optionalAuth = (req, res, next) => {
   if (!req.headers.authorization) return next();
-  let capturedStatus = 200;
   return requireAuth(req, {
-    status(code) {
-      capturedStatus = code;
-      return this;
-    },
-    json(payload) {
-      if (payload && payload.code === 'ACCOUNT_REMOVED') {
-        return res.status(capturedStatus).json(payload);
-      }
-      return next();
-    },
+    status() { return this; },
+    json() { return next(); },
   }, next);
 };
 
@@ -421,6 +372,5 @@ module.exports = {
   requireStudent,
   requireCourseAccess,
   getJwtSecret,
-  invalidateUserAuthCache,
 };
 
