@@ -598,6 +598,15 @@ function normalizeOcrText(raw) {
     .trim();
 }
 
+function updateParenBalance(balance, text) {
+  let depth = balance;
+  for (const ch of String(text || '')) {
+    if (ch === '(') depth += 1;
+    else if (ch === ')' && depth > 0) depth -= 1;
+  }
+  return depth;
+}
+
 function splitMultiQuestionsInText(text) {
   const clean = normalizeOcrText(text);
   if (!clean) return [];
@@ -638,11 +647,10 @@ function splitMultiQuestionsInText(text) {
       // Keep wrapped parenthetical / continuation lines of an Answer or Explanation attached
       const lastLine = [...current].reverse().find((x) => x.trim().length > 0) || '';
       const answerTail = current.slice(Math.max(0, current.length - 5)).join('\n');
-      const openParens = (answerTail.match(/\(/g) || []).length;
-      const closeParens = (answerTail.match(/\)/g) || []).length;
+      const parenBalance = updateParenBalance(0, answerTail);
       const isNewQuestionLine = isQuestionStartMarker(l) ||
         /^(?:Statement|Clinical\s+Case|Consider\s+the\s+following|Assertion)\s*[:\-(]/i.test(l);
-      if (!isNewQuestionLine && (openParens > closeParens || /^[a-z)\]]/.test(l) || /\([^)]*$/.test(lastLine))) {
+      if (!isNewQuestionLine && (parenBalance > 0 || /^[a-z)\]]/.test(l) || /\([^)]*$/.test(lastLine))) {
         return false;
       }
       if (!isSearchOrPromoNoiseLine(l)) {
@@ -831,6 +839,7 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
   let chapter = baseMeta.chapter ?? null;
   let explicitAnswerText = baseMeta.rawAnswerLine ?? null;
   let inAnswerOrExplanation = false;
+  let answerParenBalance = 0;
   let explanationLines = [];
   let passageLines = [];
 
@@ -843,12 +852,13 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
       inAnswerOrExplanation &&
       !/^(?:Explanation|Solution|Rationale|Correct\s*(?:Answer|Option)|Answer\s*Key|Ans(?:wer)?|Key)\b/i.test(line)
     ) {
-      const combined = `${explicitAnswerText || ''} ${explanationLines.join(' ')}`;
-      const openParens = (combined.match(/\(/g) || []).length;
-      const closeParens = (combined.match(/\)/g) || []).length;
-      if (openParens > closeParens || /^[a-z)\]]/.test(line)) {
+      if (answerParenBalance > 0 || /^[a-z)\]]/.test(line)) {
+        answerParenBalance = updateParenBalance(answerParenBalance, line);
         const cleanedCont = line.replace(/^\(/, '').replace(/\)\.?$/, '').trim();
         if (cleanedCont) explanationLines.push(cleanedCont);
+        if (answerParenBalance === 0 && /\)\.?$/.test(line)) {
+          inAnswerOrExplanation = false;
+        }
         continue;
       }
       inAnswerOrExplanation = false;
@@ -877,6 +887,7 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
     if (ansLineMatch) {
       explicitAnswerText = (ansLineMatch[1] || ansLineMatch[2] || '').trim();
       inAnswerOrExplanation = true;
+      answerParenBalance = updateParenBalance(0, explicitAnswerText);
       const parenNote = explicitAnswerText.match(/^(?:\(?[A-D1-4]\)?[^()]*)\(([^)]{8,})\)\.?$/);
       if (parenNote) {
         explanationLines.push(parenNote[1].trim());
@@ -1445,6 +1456,8 @@ async function extractQuestionsFromUnifiedStream(stream, { totalPages = 1, onPro
         meta: { pageNumbers: new Set([pageNum]), reviewReasons: [], uncertainFields: [] },
         hasOptions: false,
         hasStemText: false,
+        sawAnswerLine: false,
+        answerParenBalance: 0,
         diagramImages: [],
       };
     } else {
@@ -1466,6 +1479,20 @@ async function extractQuestionsFromUnifiedStream(stream, { totalPages = 1, onPro
       const line = item.text;
       const inlineMeta = extractInlineMetadata(line);
 
+      if (activeRegion && activeRegion.sawAnswerLine && (activeRegion.hasStemText || activeRegion.hasOptions)) {
+        const isAnswerExplanationCont =
+          activeRegion.answerParenBalance > 0 ||
+          /^(?:Explanation|Solution|Hint|Reason|Note|Rationale)\s*[:\-]/i.test(line) ||
+          /^\s*\((?![1-4A-Da-d]\)\s)/.test(line);
+        if (isAnswerExplanationCont) {
+          activeRegion.meta.pageNumbers.add(item.pageNumber);
+          activeRegion.textChunks.push(line);
+          activeRegion.answerParenBalance = updateParenBalance(activeRegion.answerParenBalance, line);
+          continue;
+        }
+        flushRegion();
+      }
+
       // Start a new question region on explicit question start if current region already has content or options
       if (isQuestionStartMarker(line) && activeRegion && (activeRegion.hasStemText || activeRegion.hasOptions || activeRegion.meta.sourceQuestionId)) {
         flushRegion();
@@ -1484,10 +1511,8 @@ async function extractQuestionsFromUnifiedStream(stream, { totalPages = 1, onPro
       if (inlineMeta.rawAnswerLine !== undefined) {
         reg.meta.rawAnswerLine = inlineMeta.rawAnswerLine;
         reg.textChunks.push(line);
-        // After an explicit answer key line when we already saw stem/options, next content belongs to next Q
-        if (reg.hasStemText || reg.hasOptions) {
-          flushRegion();
-        }
+        reg.sawAnswerLine = true;
+        reg.answerParenBalance = updateParenBalance(0, line);
         continue;
       }
 

@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { extractQuestionsFromPaper } = require('../utils/questionPaperExtractor');
+const { extractQuestionsFromPaper, extractQuestionsFromUnifiedStream } = require('../utils/questionPaperExtractor');
 
 test('12-question mixed TXT with ### Question headings extracts all 12 independently with numbers', async () => {
   const txt = [
@@ -236,4 +236,51 @@ test('Wrapped parenthetical Answer explanation stays attached and does not split
   assert.equal(res.questions[1].questionData.mainStatement, 'Should educated people work in villages?');
   assert.equal(res.questions[1].questionData.subStatements.length, 2);
   assert.equal(res.questions[1].correctOption, 'A');
+});
+
+test('Multi-page PDF/DOCX unified stream keeps wrapped parenthetical Answer explanation attached to statement_conclusion', async () => {
+  const lines = [
+    '2. Statement: Radha bought a sweet melon from the shop.',
+    'Conclusions:',
+    'I. The melon is ripe.',
+    'II. The shopkeeper has cheated Radha.',
+    'Options:',
+    'A) Only conclusion I follows',
+    'B) Only conclusion II follows',
+    'C) Both I and II follow',
+    'D) Neither I nor II follows',
+    'Answer: A) Only conclusion I follows (based strictly on the statement,',
+    'Though in real life an unripe melon can also be tasteless).',
+    '3. Statement: Should educated people work in villages?',
+    'Arguments:',
+    'I. Yes, it will improve rural development.',
+    'II. No, it limits career growth.',
+    'Options:',
+    'A) Only argument I is strong',
+    'B) Only argument II is strong',
+    'C) Both are strong',
+    'D) Neither is strong',
+    'Answer: A',
+  ];
+
+  // Put the wrapped continuation line on page 2 to simulate a PDF page boundary mid-explanation
+  const stream = lines.map((text, idx) => ({
+    kind: 'text',
+    text,
+    pageNumber: idx >= 10 ? 2 : 1,
+  }));
+
+  const questions = await extractQuestionsFromUnifiedStream(stream, { totalPages: 2 });
+  assert.equal(questions.length, 2);
+  assert.equal(questions[0].questionNumber, 2);
+  assert.equal(questions[0].questionType, 'statement_conclusion');
+  assert.equal(questions[0].correctOption, 'A');
+  assert.equal(questions[0].needsReview, false);
+  assert.match(questions[0].explanation, /based strictly on the statement/i);
+  assert.match(questions[0].explanation, /unripe melon can also be tasteless/i);
+  assert.equal(questions[1].questionNumber, 3);
+  assert.equal(questions[1].questionType, 'statement_argument');
+  assert.equal(questions[1].questionData.mainStatement, 'Should educated people work in villages?');
+  assert.equal(questions[1].questionData.subStatements.length, 2);
+  assert.equal(questions[1].correctOption, 'A');
 });
