@@ -635,6 +635,16 @@ function splitMultiQuestionsInText(text) {
     }
     if (sawAnswerInCurrent) {
       if (/^(?:Explanation|Solution|Rationale|Note)\s*[:\-]/i.test(l)) return false;
+      // Keep wrapped parenthetical / continuation lines of an Answer or Explanation attached
+      const lastLine = [...current].reverse().find((x) => x.trim().length > 0) || '';
+      const answerTail = current.slice(Math.max(0, current.length - 5)).join('\n');
+      const openParens = (answerTail.match(/\(/g) || []).length;
+      const closeParens = (answerTail.match(/\)/g) || []).length;
+      const isNewQuestionLine = isQuestionStartMarker(l) ||
+        /^(?:Statement|Clinical\s+Case|Consider\s+the\s+following|Assertion)\s*[:\-(]/i.test(l);
+      if (!isNewQuestionLine && (openParens > closeParens || /^[a-z)\]]/.test(l) || /\([^)]*$/.test(lastLine))) {
+        return false;
+      }
       if (!isSearchOrPromoNoiseLine(l)) {
         return true;
       }
@@ -820,6 +830,7 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
   let subject = baseMeta.subject ?? null;
   let chapter = baseMeta.chapter ?? null;
   let explicitAnswerText = baseMeta.rawAnswerLine ?? null;
+  let inAnswerOrExplanation = false;
   let explanationLines = [];
   let passageLines = [];
 
@@ -827,6 +838,21 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (isBoilerplateLine(line) || isSearchOrPromoNoiseLine(line)) continue;
+
+    if (
+      inAnswerOrExplanation &&
+      !/^(?:Explanation|Solution|Rationale|Correct\s*(?:Answer|Option)|Answer\s*Key|Ans(?:wer)?|Key)\b/i.test(line)
+    ) {
+      const combined = `${explicitAnswerText || ''} ${explanationLines.join(' ')}`;
+      const openParens = (combined.match(/\(/g) || []).length;
+      const closeParens = (combined.match(/\)/g) || []).length;
+      if (openParens > closeParens || /^[a-z)\]]/.test(line)) {
+        const cleanedCont = line.replace(/^\(/, '').replace(/\)\.?$/, '').trim();
+        if (cleanedCont) explanationLines.push(cleanedCont);
+        continue;
+      }
+      inAnswerOrExplanation = false;
+    }
 
     // Inline metadata lines (handles split-line "# 41 Question" + "ID:2041")
     if (/^(?:#\s*\d+|(?:Question\s*)?ID\s*[:\-]|Topic\s*(?:Name)?\s*:|Subject\s*:|Chapter\s*:)/i.test(line)) {
@@ -850,12 +876,21 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
     const ansLineMatch = line.match(/^(?:Correct\s*(?:Answer|Option)|Answer\s*Key|Ans(?:wer)?|Key)\s*(?:[:=\-.]\s*(.+)|\s+(\(?(?:iv|iii|ii|i|[A-Da-d1-4])\)?(?:\s|$).*))$/i);
     if (ansLineMatch) {
       explicitAnswerText = (ansLineMatch[1] || ansLineMatch[2] || '').trim();
+      inAnswerOrExplanation = true;
       const parenNote = explicitAnswerText.match(/^(?:\(?[A-D1-4]\)?[^()]*)\(([^)]{8,})\)\.?$/);
-      if (parenNote) explanationLines.push(parenNote[1].trim());
+      if (parenNote) {
+        explanationLines.push(parenNote[1].trim());
+      } else {
+        const openParenNote = explicitAnswerText.match(/^(?:\(?[A-D1-4]\)?[^()]*)\(([^()]+)$/);
+        if (openParenNote && openParenNote[1].trim()) {
+          explanationLines.push(openParenNote[1].trim());
+        }
+      }
       continue;
     }
 
     if (/^(?:Explanation|Solution|Rationale)\s*[:\-]/i.test(line)) {
+      inAnswerOrExplanation = true;
       explanationLines.push(line.replace(/^(?:Explanation|Solution|Rationale)\s*[:\-]\s*/i, '').trim());
       continue;
     }

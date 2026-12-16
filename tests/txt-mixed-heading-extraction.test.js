@@ -193,3 +193,47 @@ test('Inline Assertion (A) and Reason (R) on a single line extract into assertio
   assert.equal(res.questions[0].questionData.assertion, 'Bryonia is worse from motion.');
   assert.equal(res.questions[0].questionData.reason, 'Rhus tox is better from motion.');
 });
+
+test('Wrapped parenthetical Answer explanation stays attached and does not split before next Statement question', async () => {
+  const txt = [
+    '2. Statement: All ripe melons are sweet.',
+    'Conclusions:',
+    'I. No unripe melon is sweet.',
+    'II. Some sweet fruits are ripe melons.',
+    'Options:',
+    'A) Only conclusion I follows',
+    'B) Only conclusion II follows',
+    'C) Both follow',
+    'D) Neither follows',
+    'Answer: A) Only conclusion I follows (based strictly on the statement, though in real life',
+    'an unripe melon can also be tasteless).',
+    '',
+    '3. Statement: Should educated people work in villages?',
+    'Arguments:',
+    'I. Yes, it will improve rural development.',
+    'II. No, it limits career growth.',
+    'Options:',
+    'A) Only argument I is strong',
+    'B) Only argument II is strong',
+    'C) Both are strong',
+    'D) Neither is strong',
+    'Answer: A',
+  ].join('\n');
+
+  const res = await extractQuestionsFromPaper({
+    buffer: Buffer.from(txt, 'utf8'),
+    originalname: 'wrapped-answer-statement.txt',
+    mimetype: 'text/plain',
+  }, { useAi: false });
+
+  assert.equal(res.questions.length, 2);
+  assert.equal(res.questions[0].questionNumber, 2);
+  assert.equal(res.questions[0].questionType, 'statement_conclusion');
+  assert.equal(res.questions[0].correctOption, 'A');
+  assert.match(res.questions[0].explanation, /unripe melon can also be tasteless/i);
+  assert.equal(res.questions[1].questionNumber, 3);
+  assert.equal(res.questions[1].questionType, 'statement_argument');
+  assert.equal(res.questions[1].questionData.mainStatement, 'Should educated people work in villages?');
+  assert.equal(res.questions[1].questionData.subStatements.length, 2);
+  assert.equal(res.questions[1].correctOption, 'A');
+});
