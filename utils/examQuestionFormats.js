@@ -711,28 +711,78 @@ function formatMatchPairOption(raw) {
   const trimmed = raw.trim();
   if (!trimmed) return trimmed;
 
-  // Quick guard: must look like match-the-following tokens (only A-F, I, V, J, commas, hyphens/dashes, colons, spaces, dots, semicolons)
-  if (!/^[A-FIVJ,.;:\-\u2013\u2014\s]+$/i.test(trimmed)) return trimmed;
-  const normalizedInput = trimmed
-    .replace(/\bAA(I{1,3}|IV|VI?)\b/gi, 'A-$1')
-    .replace(/\bA[-:\u2013\u2014]?J\b/gi, 'A-I')
-    .replace(/([A-F])\s*[-:\u2013\u2014]?\s*(I{1,3}|IV|VI?)\b/gi, '$1-$2');
-  const chunks = normalizedInput
+  // Quick guard: only A-F, I, V, J, L, 1, and match-pair punctuation
+  if (!/^[A-FIVJL1,.;:\-\u2013\u2014\s]+$/i.test(trimmed)) return trimmed;
+
+  const chunks = trimmed
     .split(/[,.;\s]+/)
     .map((s) => s.trim())
     .filter(Boolean);
+  if (chunks.length < 3) return trimmed;
 
-  const pairs = [];
-  for (const chunk of chunks) {
-    const m = chunk.match(/^([A-F])\s*-?\s*(I{1,3}|IV|VI?)$/i);
+  const parsed = [];
+  const usedRomans = new Set();
+
+  for (let chunk of chunks) {
+    // Normalize en-dash / em-dash / colon to hyphen
+    chunk = chunk.replace(/[\u2013\u2014:]/g, '-');
+    // Fix OCR doubled-A before Roman: AAI / AAII / AAIV -> A-I / A-II / A-IV
+    chunk = chunk.replace(/^AA(I{1,3}|IV|VI?)$/i, 'A-$1');
+    // Fix OCR AJ / AJL -> A-I
+    chunk = chunk.replace(/^A-?(?:JL|J)$/i, 'A-I');
+
+    // Bare key (e.g. "A" in "A B-II, CII, D-IV") -> defer Roman inference
+    if (/^[A-F]$/i.test(chunk)) {
+      parsed.push({ key: chunk.toUpperCase(), roman: null, ambiguousIL: false });
+      continue;
+    }
+
+    const m = chunk.match(/^([A-F])\s*-?\s*([IVJL1]{1,4})$/i);
     if (!m) return trimmed;
-    pairs.push(`${m[1].toUpperCase()}-${m[2].toUpperCase()}`);
+    const key = m[1].toUpperCase();
+    let rawRom = m[2].toUpperCase();
+
+    // OCR artifact "C-1IV" -> "IV" (leading '1' noise before IV)
+    if (/^1IV$/.test(rawRom)) {
+      rawRom = 'IV';
+    } else {
+      rawRom = rawRom.replace(/1/g, 'I').replace(/J/g, 'I');
+    }
+
+    const isAmbiguousIL = rawRom === 'IL';
+    if (isAmbiguousIL) {
+      rawRom = 'II';
+    } else {
+      rawRom = rawRom.replace(/L/g, 'I');
+    }
+
+    if (!/^(?:I{1,3}|IV|VI?)$/.test(rawRom)) return trimmed;
+    usedRomans.add(rawRom);
+    parsed.push({ key, roman: rawRom, ambiguousIL: isAmbiguousIL });
   }
 
-  // Require at least 3 distinct left-hand keys (e.g. A, B, C, D) to avoid mangling normal text
-  const distinctKeys = new Set(pairs.map((p) => p.split('-')[0]));
-  if (pairs.length < 3 || distinctKeys.size < 3) return trimmed;
-  return pairs.join(', ');
+  const romanPairCount = parsed.filter((p) => p.roman !== null).length;
+  if (romanPairCount < 2) return trimmed;
+
+  // Context-aware disambiguation for ambiguous "IL" (II vs III) and bare key
+  for (const item of parsed) {
+    if (item.ambiguousIL && usedRomans.has('II') && !usedRomans.has('III')) {
+      // If another pair already uses II, IL was likely III
+      const otherHasII = parsed.some((p) => p !== item && p.roman === 'II');
+      if (otherHasII) {
+        item.roman = 'III';
+        usedRomans.add('III');
+      }
+    }
+    if (item.roman === null) {
+      item.roman = !usedRomans.has('I') ? 'I' : (!usedRomans.has('III') ? 'III' : 'I');
+      usedRomans.add(item.roman);
+    }
+  }
+
+  const distinctKeys = new Set(parsed.map((p) => p.key));
+  if (parsed.length < 3 || distinctKeys.size < 3) return trimmed;
+  return parsed.map((p) => `${p.key}-${p.roman}`).join(', ');
 }
 
 function formatOptionSequence(raw, { isSequenceContext = false } = {}) {

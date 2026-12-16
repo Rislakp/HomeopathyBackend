@@ -38,6 +38,14 @@ test('formatMatchPairOption fixes OCR-garbled match pairs and preserves normal t
   assert.equal(formatMatchPairOption('A-I, B-II,C-III D-IV'), 'A-I, B-II, C-III, D-IV');
   assert.equal(formatMatchPairOption('A–I; B–II; C–III; D–IV'), 'A-I, B-II, C-III, D-IV');
   assert.equal(formatMatchPairOption('A:I, B:II, C:III, D:IV'), 'A-I, B-II, C-III, D-IV');
+  assert.equal(formatMatchPairOption('AJL BI, CII, DIV'), 'A-I, B-I, C-II, D-IV');
+  assert.equal(formatMatchPairOption('AI BIL CIV, D-1'), 'A-I, B-II, C-IV, D-I');
+  assert.equal(formatMatchPairOption('AIII, B-IV, C-I, D-II'), 'A-III, B-IV, C-I, D-II');
+  assert.equal(formatMatchPairOption('A-IV,B-II,C-I, D-I'), 'A-IV, B-II, C-I, D-I');
+  assert.equal(formatMatchPairOption('A B-II, CII, D-IV'), 'A-I, B-II, C-II, D-IV');
+  assert.equal(formatMatchPairOption('AI BIL, C-1IV, D-1'), 'A-I, B-II, C-IV, D-I');
+  assert.equal(formatMatchPairOption('AAI, BIL C-I, D-IV'), 'A-I, B-II, C-I, D-IV');
+  assert.equal(formatMatchPairOption('A-IV, B-I, C-II, D-I'), 'A-IV, B-I, C-II, D-I');
   assert.equal(formatMatchPairOption('AJ B-I,C-II D-IV'), 'A-I, B-I, C-II, D-IV');
   assert.equal(formatMatchPairOption('AAI BIII, CIV, D-I'), 'A-I, B-III, C-IV, D-I');
   assert.equal(formatMatchPairOption('AAI BIII CI, D-IV'), 'A-I, B-III, C-I, D-IV');
