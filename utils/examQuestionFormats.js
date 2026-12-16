@@ -706,6 +706,35 @@ function normalizeQuestionReviewMetadata(q, index) {
  * Validates and sanitizes a single question across standard & advanced Homeopathy MCQ formats.
  * Preserves 100% backward compatibility for standard MCQs.
  */
+function formatMatchPairOption(raw) {
+  if (typeof raw !== 'string') return raw;
+  const trimmed = raw.trim();
+  if (!trimmed) return trimmed;
+
+  // Quick guard: must look like match-the-following tokens (only A-F, I, V, J, commas, hyphens/dashes, colons, spaces, dots, semicolons)
+  if (!/^[A-FIVJ,.;:\-\u2013\u2014\s]+$/i.test(trimmed)) return trimmed;
+  const normalizedInput = trimmed
+    .replace(/\bAA(I{1,3}|IV|VI?)\b/gi, 'A-$1')
+    .replace(/\bA[-:\u2013\u2014]?J\b/gi, 'A-I')
+    .replace(/([A-F])\s*[-:\u2013\u2014]?\s*(I{1,3}|IV|VI?)\b/gi, '$1-$2');
+  const chunks = normalizedInput
+    .split(/[,.;\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const pairs = [];
+  for (const chunk of chunks) {
+    const m = chunk.match(/^([A-F])\s*-?\s*(I{1,3}|IV|VI?)$/i);
+    if (!m) return trimmed;
+    pairs.push(`${m[1].toUpperCase()}-${m[2].toUpperCase()}`);
+  }
+
+  // Require at least 3 distinct left-hand keys (e.g. A, B, C, D) to avoid mangling normal text
+  const distinctKeys = new Set(pairs.map((p) => p.split('-')[0]));
+  if (pairs.length < 3 || distinctKeys.size < 3) return trimmed;
+  return pairs.join(', ');
+}
+
 function formatOptionSequence(raw, { isSequenceContext = false } = {}) {
   if (typeof raw !== 'string') return raw;
   const trimmed = raw.trim();
@@ -772,7 +801,10 @@ function normalizeOptionsSequences(options, { questionType = null } = {}) {
   const normalized = { ...options };
   for (const k of ['A', 'B', 'C', 'D']) {
     if (typeof normalized[k] === 'string') {
-      normalized[k] = formatOptionSequence(normalized[k], { isSequenceContext });
+      const matchFormatted = formatMatchPairOption(normalized[k]);
+      normalized[k] = matchFormatted !== normalized[k]
+        ? matchFormatted
+        : formatOptionSequence(normalized[k], { isSequenceContext });
     }
   }
   return normalized;
@@ -1684,6 +1716,7 @@ module.exports = {
   mergeExamQuestionsWithExisting,
   applyValidatedQuestionToSubDoc,
   validateAndSanitizeQuestion,
+  formatMatchPairOption,
   formatOptionSequence,
   normalizeOptionsSequences,
   getQuestionImageUrls,

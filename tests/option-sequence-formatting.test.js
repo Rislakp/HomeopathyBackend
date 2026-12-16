@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  formatMatchPairOption,
   formatOptionSequence,
   validateAndSanitizeQuestion,
 } = require('../utils/examQuestionFormats');
@@ -30,6 +31,21 @@ test('formatOptionSequence normalizes sequence patterns and preserves normal tex
   // Idempotency
   assert.equal(formatOptionSequence(formatOptionSequence('ABCD')), 'A, B, C, D');
   assert.equal(formatOptionSequence(formatOptionSequence('D,C,B A')), 'D, C, B, A');
+});
+
+test('formatMatchPairOption fixes OCR-garbled match pairs and preserves normal text', () => {
+  assert.equal(formatMatchPairOption('A-I B-II, C-III, D-IV'), 'A-I, B-II, C-III, D-IV');
+  assert.equal(formatMatchPairOption('A-I, B-II,C-III D-IV'), 'A-I, B-II, C-III, D-IV');
+  assert.equal(formatMatchPairOption('A–I; B–II; C–III; D–IV'), 'A-I, B-II, C-III, D-IV');
+  assert.equal(formatMatchPairOption('A:I, B:II, C:III, D:IV'), 'A-I, B-II, C-III, D-IV');
+  assert.equal(formatMatchPairOption('AJ B-I,C-II D-IV'), 'A-I, B-I, C-II, D-IV');
+  assert.equal(formatMatchPairOption('AAI BIII, CIV, D-I'), 'A-I, B-III, C-IV, D-I');
+  assert.equal(formatMatchPairOption('AAI BIII CI, D-IV'), 'A-I, B-III, C-I, D-IV');
+  assert.equal(formatMatchPairOption('A-IV,B-II, C-II, D-I'), 'A-IV, B-II, C-II, D-I');
+  assert.equal(formatMatchPairOption('Vitamin D'), 'Vitamin D');
+  assert.equal(formatMatchPairOption('Stage I'), 'Stage I');
+  assert.equal(formatMatchPairOption('Kerala'), 'Kerala');
+  assert.equal(formatMatchPairOption(formatMatchPairOption('AAI BIII, CIV, D-I')), 'A-I, B-III, C-IV, D-I');
 });
 
 test('Extraction and validateAndSanitizeQuestion format sequence options while keeping correctOption A-D', async () => {

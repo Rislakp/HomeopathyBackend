@@ -172,3 +172,24 @@ test('TXT with HTML entities (&#x20;, &#x57;, &#xA0;), backslash separators, and
   assert.equal(res.questions[1].correctOption, 'C');
   assert.equal(res.questions[1].optionLabelStyle, 'numeric');
 });
+
+test('Inline Assertion (A) and Reason (R) on a single line extract into assertion_reason questionData', async () => {
+  const txt = [
+    '1. Given below are two statements:',
+    'Assertion (A): Bryonia is worse from motion. Reason (R): Rhus tox is better from motion.',
+    'A) Both true and R explains A',
+    'B) Both true and R does not explain A',
+    'C) A true, R false',
+    'D) A false, R true',
+    'Answer: B',
+  ].join('\n');
+  const res = await extractQuestionsFromPaper({
+    buffer: Buffer.from(txt, 'utf8'),
+    originalname: 'inline-ar.txt',
+    mimetype: 'text/plain',
+  }, { useAi: false });
+  assert.equal(res.questions.length, 1);
+  assert.equal(res.questions[0].questionType, 'assertion_reason');
+  assert.equal(res.questions[0].questionData.assertion, 'Bryonia is worse from motion.');
+  assert.equal(res.questions[0].questionData.reason, 'Rhus tox is better from motion.');
+});

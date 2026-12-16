@@ -1081,8 +1081,8 @@ function parseStructuredQuestionText(rawBlock, baseMeta = {}) {
 function classifyStructuredStem(lines, fullStemText) {
   const joined = lines.join('\n');
 
-  const hasAssertion = /(?:^|\n)\s*(?:[•\-*]\s*)?Assertion\s*(?:\(\s*A\s*\))?\s*[:\-]/i.test(joined);
-  const hasReason = /(?:^|\n)\s*(?:[•\-*]\s*)?Reason\s*(?:\(\s*R\s*\))?\s*[:\-]/i.test(joined);
+  const hasAssertion = /(?:^|\n|\s)(?:[•\-*]\s*)?Assertion\s*(?:\(?\s*A\s*\)?)?\s*[:\-]/i.test(joined);
+  const hasReason = /(?:^|\n|\s)(?:[•\-*]\s*)?Reason\s*(?:\(?\s*R\s*\)?)?\s*[:\-]/i.test(joined);
   const hasStatement1 = /(?:^|\n)\s*(?:[•\-*]\s*)?Statement\s*(?:I|1)\s*[:\-]/i.test(joined);
   const hasStatement2 = /(?:^|\n)\s*(?:[•\-*]\s*)?Statement\s*(?:II|2)\s*[:\-]/i.test(joined);
   const hasConflictingTypeMarkers = (hasAssertion || hasReason) && (hasStatement1 || hasStatement2);
@@ -1116,9 +1116,13 @@ function classifyStructuredStem(lines, fullStemText) {
     };
   }
 
-  // 2. Assertion and Reason
-  const assertMatch = joined.match(/(?:^|\n)\s*(?:[•\-*]\s*)?Assertion\s*(?:\(\s*A\s*\))?\s*[:\-]\s*([\s\S]+?)(?=(?:\n\s*(?:[•\-*]\s*)?Reason\s*(?:\(\s*R\s*\))?\s*[:\-]))/i);
-  const reasonMatch = joined.match(/(?:^|\n)\s*(?:[•\-*]\s*)?Reason\s*(?:\(\s*R\s*\))?\s*[:\-]\s*([\s\S]+)$/i);
+  // 2. Assertion and Reason (supports multi-line, inline, Assertion A/Reason R, and shorthand A:/R:)
+  const assertMatch =
+    joined.match(/(?:^|\n|\s)(?:[•\-*]\s*)?Assertion\s*(?:\(?\s*A\s*\)?)?\s*[:\-]\s*([\s\S]+?)(?=(?:\n|\s)(?:[•\-*]\s*)?Reason\s*(?:\(?\s*R\s*\)?)?\s*[:\-])/i) ||
+    joined.match(/(?:^|\n)\s*A\s*[:\-]\s*([\s\S]+?)(?=\n\s*R\s*[:\-])/i);
+  const reasonMatch =
+    joined.match(/(?:^|\n|\s)(?:[•\-*]\s*)?Reason\s*(?:\(?\s*R\s*\)?)?\s*[:\-]\s*([\s\S]+)$/i) ||
+    joined.match(/(?:^|\n)\s*R\s*[:\-]\s*([\s\S]+)$/i);
   if (assertMatch && reasonMatch) {
     const idx = joined.indexOf(assertMatch[0]);
     const promptBefore = idx > 0 ? joined.slice(0, idx).trim() : '';
@@ -1310,11 +1314,11 @@ function parseRomanSubItems(text) {
 async function preprocessImageForOcr(buffer) {
   const meta = await sharp(buffer).metadata().catch(() => ({}));
   let pipeline = sharp(buffer);
-  if (meta.width && meta.width < 1100) {
-    const targetWidth = Math.min(2200, Math.round(meta.width * 2.4));
+  if (meta.width && meta.width < 1600) {
+    const targetWidth = Math.min(2600, Math.round(meta.width * 2.5));
     pipeline = pipeline.resize({ width: targetWidth, kernel: 'lanczos3' });
   }
-  return pipeline.grayscale().normalize().sharpen().toBuffer();
+  return pipeline.grayscale().normalize().linear(1.25, -20).sharpen({ sigma: 1.1 }).toBuffer();
 }
 
 /**
