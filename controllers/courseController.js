@@ -903,18 +903,25 @@ exports.getCourses = async (req, res) => {
   try {
     const { parsePaginationParams, buildPaginationResponse } = require('../utils/pagination');
     const query = req.query || {};
+    const fetchAll =
+      String(query.all || '').toLowerCase() === 'true' ||
+      String(query.limit || '').toLowerCase() === 'all';
 
-    let page, limit, skip;
-    try {
-      const parsed = parsePaginationParams(query, { defaultLimit: 20, maxLimit: 100 });
-      page = parsed.page;
-      limit = parsed.limit;
-      skip = parsed.skip;
-    } catch (pagErr) {
-      return res.status(pagErr.statusCode || 400).json({
-        success: false,
-        message: pagErr.message,
-      });
+    let page = 1;
+    let limit = null;
+    let skip = 0;
+    if (!fetchAll) {
+      try {
+        const parsed = parsePaginationParams(query, { defaultLimit: 20, maxLimit: 100 });
+        page = parsed.page;
+        limit = parsed.limit;
+        skip = parsed.skip;
+      } catch (pagErr) {
+        return res.status(pagErr.statusCode || 400).json({
+          success: false,
+          message: pagErr.message,
+        });
+      }
     }
 
     const { search, status, category } = query;
@@ -946,31 +953,46 @@ exports.getCourses = async (req, res) => {
       ];
     }
 
-    const cacheKey = `courses_list_${page}_${limit}_${search || ''}_${status || ''}_${category || ''}_${canSignS3Media ? 'admin' : 'public'}`;
+    const cacheKey = `courses_list_${fetchAll ? 'all' : `${page}_${limit}`}_${search || ''}_${status || ''}_${category || ''}_${canSignS3Media ? 'admin' : 'public'}`;
     const cachedData = memoryCache.get(cacheKey);
     if (cachedData) {
       return res.status(200).json(cachedData);
     }
 
+    const publishedFilter = filter.status
+      ? (filter.status.test('published') ? filter : null)
+      : { ...filter, status: new RegExp('^published$', 'i') };
+
     const courseQuery = Course.find(filter);
     let total;
+    let publishedCount = 0;
     let courses;
     const isMongooseQuery = courseQuery && typeof courseQuery.select === 'function';
     if (isMongooseQuery) {
-      [total, courses] = await Promise.all([
+      let listQuery = courseQuery
+        .select('courseId courseTitle instructor price shortDescription duration status thumbnail thumbnailMedia bannerUrl courseBanner category modules._id modules.duration modules.durationMinutes modules.lessons.durationOrPages modules.lessons.videoDuration modules.lessons.duration createdAt updatedAt')
+        .sort({ createdAt: -1 });
+      if (!fetchAll) {
+        listQuery = listQuery.skip(skip).limit(limit);
+      }
+
+      const [docTotal, docPublished, docCourses] = await Promise.all([
         Course.countDocuments(filter),
-        courseQuery
-          .select('courseId courseTitle instructor price shortDescription duration status thumbnail thumbnailMedia bannerUrl courseBanner category modules._id modules.duration modules.durationMinutes modules.lessons.durationOrPages modules.lessons.videoDuration modules.lessons.duration createdAt updatedAt')
-          .sort({ createdAt: -1 })
-          .skip(skip)
-          .limit(limit)
-          .lean(),
+        publishedFilter ? Course.countDocuments(publishedFilter) : Promise.resolve(0),
+        listQuery.lean(),
       ]);
+      total = docTotal;
+      publishedCount = docPublished;
+      courses = docCourses;
     } else {
       // Keep lightweight array-returning model mocks usable without changing the Mongoose production path.
       const allCourses = await courseQuery;
       total = allCourses.length;
-      courses = allCourses.slice(skip, skip + limit).map((course) => (
+      publishedCount = publishedFilter
+        ? allCourses.filter((c) => String(c?.status || '').toLowerCase() === 'published').length
+        : 0;
+      const sliced = fetchAll ? allCourses : allCourses.slice(skip, skip + limit);
+      courses = sliced.map((course) => (
         course && typeof course.toObject === 'function'
           ? course.toObject({ virtuals: true })
           : course
@@ -1019,7 +1041,8 @@ exports.getCourses = async (req, res) => {
       };
     }));
 
-    const pagination = buildPaginationResponse(total, page, limit);
+    const effectiveLimit = fetchAll ? (total > 0 ? total : (serialized.length || 1)) : limit;
+    const pagination = buildPaginationResponse(total, page, effectiveLimit);
 
     const responsePayload = {
       success: true,
@@ -1027,6 +1050,11 @@ exports.getCourses = async (req, res) => {
       pagination: pagination,
       count: serialized.length,
       total: pagination.total,
+      publishedCount,
+      summary: {
+        totalCourses: pagination.total,
+        publishedCount,
+      },
       page: pagination.page,
       limit: pagination.limit,
       totalPages: pagination.totalPages,
