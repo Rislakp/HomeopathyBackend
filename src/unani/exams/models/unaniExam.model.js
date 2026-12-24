@@ -1,11 +1,27 @@
 const mongoose = require('mongoose');
 
+const { UNANI_QUESTION_TYPES } = require('../validators/unaniQuestionFormats');
+
 const unaniQuestionSchema = new mongoose.Schema(
   {
+    questionNumber: {
+      type: Number,
+      default: null,
+    },
+    questionType: {
+      type: String,
+      enum: UNANI_QUESTION_TYPES,
+      default: 'standard_mcq',
+      trim: true,
+    },
     questionText: {
       type: String,
       required: [true, 'Question text is required'],
       trim: true,
+    },
+    questionData: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
     },
     passage: {
       type: String,
@@ -17,6 +33,15 @@ const unaniQuestionSchema = new mongoose.Schema(
       trim: true,
       default: null,
     },
+    imageCaption: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    optionImages: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
     tableData: {
       type: mongoose.Schema.Types.Mixed,
       default: null,
@@ -26,6 +51,15 @@ const unaniQuestionSchema = new mongoose.Schema(
       B: { type: String, required: true, trim: true },
       C: { type: String, required: true, trim: true },
       D: { type: String, required: true, trim: true },
+    },
+    optionLabels: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+    optionLabelStyle: {
+      type: String,
+      enum: ['alpha', 'numeric', 'roman', null],
+      default: null,
     },
     correctOption: {
       type: String,

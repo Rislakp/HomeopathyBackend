@@ -1,3 +1,5 @@
+const { validateAndSanitizeUnaniQuestion } = require('./unaniQuestionFormats');
+
 /**
  * Validation rules for Unani Exam Module
  */
@@ -43,43 +45,59 @@ function validateUnaniExamCreateOrUpdate(data, isUpdate = false) {
     }
   }
 
+  let sanitizedQuestions;
+  if (data.questions !== undefined) {
+    if (!Array.isArray(data.questions)) {
+      errors.push('questions must be an array.');
+    } else {
+      const qCheck = validateUnaniQuestionsList(data.questions);
+      if (!qCheck.isValid) {
+        errors.push(...qCheck.errors);
+      } else {
+        sanitizedQuestions = qCheck.questions;
+      }
+    }
+  }
+
   return {
     isValid: errors.length === 0,
     errors,
+    ...(sanitizedQuestions !== undefined ? { questions: sanitizedQuestions } : {}),
   };
 }
 
-function validateUnaniQuestion(data) {
+function validateUnaniQuestion(data, index = 0) {
+  const res = validateAndSanitizeUnaniQuestion(data, index);
+  return {
+    isValid: res.valid,
+    errors: res.valid ? [] : [res.error],
+    ...(res.valid ? { question: res.question } : {}),
+  };
+}
+
+function validateUnaniQuestionsList(questionsList) {
+  if (!Array.isArray(questionsList)) {
+    return { isValid: false, errors: ['Questions array is required.'], questions: [] };
+  }
   const errors = [];
-
-  if (!data.questionText || !String(data.questionText).trim()) {
-    errors.push('Question text is required.');
+  const sanitized = [];
+  for (let i = 0; i < questionsList.length; i++) {
+    const res = validateAndSanitizeUnaniQuestion(questionsList[i], i);
+    if (!res.valid) {
+      errors.push(res.error);
+    } else {
+      sanitized.push(res.question);
+    }
   }
-
-  if (!data.options || typeof data.options !== 'object') {
-    errors.push('Options (A, B, C, D) are required.');
-  } else {
-    ['A', 'B', 'C', 'D'].forEach((opt) => {
-      if (data.options[opt] === undefined || data.options[opt] === null || !String(data.options[opt]).trim()) {
-        errors.push(`Option ${opt} is required.`);
-      }
-    });
-  }
-
-  if (
-    !data.correctOption ||
-    !['A', 'B', 'C', 'D'].includes(String(data.correctOption).toUpperCase().trim())
-  ) {
-    errors.push('correctOption must be one of: A, B, C, D.');
-  }
-
   return {
     isValid: errors.length === 0,
     errors,
+    questions: sanitized,
   };
 }
 
 module.exports = {
   validateUnaniExamCreateOrUpdate,
   validateUnaniQuestion,
+  validateUnaniQuestionsList,
 };

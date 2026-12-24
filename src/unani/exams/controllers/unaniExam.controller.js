@@ -3,6 +3,7 @@ const unaniExamService = require('../services/unaniExam.service');
 const {
   validateUnaniExamCreateOrUpdate,
   validateUnaniQuestion,
+  validateUnaniQuestionsList,
 } = require('../validators/unaniExam.validator');
 
 /**
@@ -20,7 +21,10 @@ async function createExam(req, res) {
       });
     }
 
-    const exam = await unaniExamService.createExam(req.body);
+    const payload = validation.questions !== undefined
+      ? { ...req.body, questions: validation.questions }
+      : req.body;
+    const exam = await unaniExamService.createExam(payload);
     return res.status(201).json({
       success: true,
       message: 'Unani exam created successfully.',
@@ -109,7 +113,10 @@ async function updateExam(req, res) {
       });
     }
 
-    const updatedExam = await unaniExamService.updateExam(req.params.id, req.body);
+    const payload = validation.questions !== undefined
+      ? { ...req.body, questions: validation.questions }
+      : req.body;
+    const updatedExam = await unaniExamService.updateExam(req.params.id, payload);
     if (!updatedExam) {
       return res.status(404).json({
         success: false,
@@ -173,7 +180,7 @@ async function addQuestion(req, res) {
       });
     }
 
-    const updatedExam = await unaniExamService.addQuestion(req.params.examId, req.body);
+    const updatedExam = await unaniExamService.addQuestion(req.params.examId, validation.question || req.body);
     if (!updatedExam) {
       return res.status(404).json({
         success: false,
@@ -258,10 +265,19 @@ async function getQuestionById(req, res) {
  */
 async function updateQuestion(req, res) {
   try {
+    const validation = validateUnaniQuestion(req.body);
+    if (!validation.isValid) {
+      return res.status(400).json({
+        success: false,
+        message: 'Validation Error',
+        errors: validation.errors,
+      });
+    }
+
     const updatedExam = await unaniExamService.updateQuestion(
       req.params.examId,
       req.params.questionId,
-      req.body
+      validation.question || req.body
     );
     if (!updatedExam) {
       return res.status(404).json({
@@ -326,7 +342,16 @@ async function addQuestionsBulk(req, res) {
       });
     }
 
-    const updatedExam = await unaniExamService.addQuestionsBulk(req.params.examId, questionsList);
+    const validation = validateUnaniQuestionsList(questionsList);
+    if (!validation.isValid) {
+      return res.status(400).json({
+        success: false,
+        message: 'Validation Error',
+        errors: validation.errors,
+      });
+    }
+
+    const updatedExam = await unaniExamService.addQuestionsBulk(req.params.examId, validation.questions);
     if (!updatedExam) {
       return res.status(404).json({
         success: false,

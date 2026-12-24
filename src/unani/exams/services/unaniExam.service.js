@@ -4,18 +4,12 @@ const { buildPdfWatermark } = require('../../../student/answerKey.controller');
 const UnaniExam = require('../models/unaniExam.model');
 const UnaniExamResult = require('../models/unaniExamResult.model');
 const { loadPdfImages, drawPdfImage } = require('../../../../utils/pdfImages');
-let Exam;
-try {
-  Exam = require('../../../../models/Exam');
-} catch (e) {
-  // Exam model optional
-}
-let TestResult;
-try {
-  TestResult = require('../../../common/models/testResult.model');
-} catch (e) {
-  // TestResult model optional
-}
+const { signImageForViewer } = require('../../../../utils/s3MediaSigner');
+const {
+  validateAndSanitizeUnaniQuestion,
+  sanitizeUnaniQuestionForStudent,
+  signUnaniQuestionMediaLinks,
+} = require('../validators/unaniQuestionFormats');
 let Student;
 try {
   Student = require('../../../../models/Student');
@@ -56,10 +50,22 @@ async function resolveStudentId(reqUser) {
   return null;
 }
 
+function buildSanitizedUnaniQuestionDoc(rawQ, index = 0) {
+  const res = validateAndSanitizeUnaniQuestion(rawQ, index);
+  if (!res.valid) {
+    const err = new Error(res.error);
+    err.statusCode = 400;
+    throw err;
+  }
+  return res.question;
+}
+
 /**
  * Create a new Unani exam
  */
 async function createExam(examData) {
+  const rawQuestions = Array.isArray(examData.questions) ? examData.questions : [];
+  const sanitizedQuestions = rawQuestions.map((q, idx) => buildSanitizedUnaniQuestionDoc(q, idx));
   const sanitized = {
     title: String(examData.title || '').trim(),
     description: String(examData.description || '').trim(),
@@ -70,7 +76,7 @@ async function createExam(examData) {
     negativeMarkPenalty: Number(examData.negativeMarkPenalty || examData.negativeMark || 0),
     durationMinutes: Number(examData.durationMinutes),
     status: examData.status || 'Published',
-    questions: Array.isArray(examData.questions) ? examData.questions : [],
+    questions: sanitizedQuestions,
   };
   sanitized.totalQuestions = sanitized.questions.length;
 
@@ -128,6 +134,9 @@ async function updateExam(examId, updateData) {
   }
   if (updateData.durationMinutes !== undefined) exam.durationMinutes = Number(updateData.durationMinutes);
   if (updateData.status !== undefined) exam.status = updateData.status;
+  if (Array.isArray(updateData.questions)) {
+    exam.questions = updateData.questions.map((q, idx) => buildSanitizedUnaniQuestionDoc(q, idx));
+  }
 
   // Always force courseId & examType
   exam.courseId = 'unani';
@@ -153,20 +162,8 @@ async function addQuestion(examId, questionData) {
   const exam = await UnaniExam.findOne({ _id: examId, courseId: 'unani' });
   if (!exam) return null;
 
-  exam.questions.push({
-    questionText: String(questionData.questionText).trim(),
-    passage: questionData.passage ? String(questionData.passage).trim() : null,
-    imageUrl: questionData.imageUrl ? String(questionData.imageUrl).trim() : null,
-    tableData: questionData.tableData || null,
-    options: {
-      A: String(questionData.options.A).trim(),
-      B: String(questionData.options.B).trim(),
-      C: String(questionData.options.C).trim(),
-      D: String(questionData.options.D).trim(),
-    },
-    correctOption: String(questionData.correctOption).toUpperCase().trim(),
-    explanation: questionData.explanation ? String(questionData.explanation).trim() : '',
-  });
+  const sanitizedQ = buildSanitizedUnaniQuestionDoc(questionData, exam.questions.length);
+  exam.questions.push(sanitizedQ);
 
   exam.totalQuestions = exam.questions.length;
   await exam.save();
@@ -182,12 +179,7 @@ async function getQuestions(examId, isStudent = false) {
   if (!exam) return null;
 
   if (isStudent) {
-    return exam.questions.map((q) => {
-      const qObj = q.toObject ? q.toObject() : { ...q };
-      delete qObj.correctOption;
-      delete qObj.explanation;
-      return qObj;
-    });
+    return exam.questions.map((q) => sanitizeUnaniQuestionForStudent(q));
   }
 
   return exam.questions;
@@ -215,18 +207,17 @@ async function updateQuestion(examId, questionId, updateData) {
   const q = exam.questions.id(questionId);
   if (!q) return null;
 
-  if (updateData.questionText !== undefined) q.questionText = String(updateData.questionText).trim();
-  if (updateData.passage !== undefined) q.passage = updateData.passage ? String(updateData.passage).trim() : null;
-  if (updateData.imageUrl !== undefined) q.imageUrl = updateData.imageUrl ? String(updateData.imageUrl).trim() : null;
-  if (updateData.tableData !== undefined) q.tableData = updateData.tableData;
-  if (updateData.options) {
-    if (updateData.options.A !== undefined) q.options.A = String(updateData.options.A).trim();
-    if (updateData.options.B !== undefined) q.options.B = String(updateData.options.B).trim();
-    if (updateData.options.C !== undefined) q.options.C = String(updateData.options.C).trim();
-    if (updateData.options.D !== undefined) q.options.D = String(updateData.options.D).trim();
-  }
-  if (updateData.correctOption !== undefined) q.correctOption = String(updateData.correctOption).toUpperCase().trim();
-  if (updateData.explanation !== undefined) q.explanation = String(updateData.explanation).trim();
+  const existingObj = q.toObject ? q.toObject() : { ...q };
+  const mergedInput = {
+    ...existingObj,
+    ...updateData,
+    options: updateData.options
+      ? { ...(existingObj.options || {}), ...updateData.options }
+      : existingObj.options,
+    _id: q._id,
+  };
+  const sanitizedQ = buildSanitizedUnaniQuestionDoc(mergedInput, 0);
+  Object.assign(q, sanitizedQ);
 
   await exam.save();
   return exam;
@@ -255,21 +246,9 @@ async function addQuestionsBulk(examId, questionsList) {
   if (!exam) return null;
 
   if (Array.isArray(questionsList)) {
-    questionsList.forEach((q) => {
-      exam.questions.push({
-        questionText: String(q.questionText || '').trim(),
-        passage: q.passage ? String(q.passage).trim() : null,
-        imageUrl: q.imageUrl ? String(q.imageUrl).trim() : null,
-        tableData: q.tableData || null,
-        options: {
-          A: String(q.options?.A || '').trim(),
-          B: String(q.options?.B || '').trim(),
-          C: String(q.options?.C || '').trim(),
-          D: String(q.options?.D || '').trim(),
-        },
-        correctOption: String(q.correctOption || 'A').toUpperCase().trim(),
-        explanation: q.explanation ? String(q.explanation).trim() : '',
-      });
+    const startIdx = exam.questions.length;
+    questionsList.forEach((q, idx) => {
+      exam.questions.push(buildSanitizedUnaniQuestionDoc(q, startIdx + idx));
     });
   }
 
@@ -304,12 +283,15 @@ async function startExam(examId, reqUser) {
     return { error: `Maximum attempts (${maxAttempts}) reached for this exam.` };
   }
 
-  const sanitizedQuestions = exam.questions.map((q) => {
-    const qObj = q.toObject ? q.toObject() : { ...q };
-    delete qObj.correctOption;
-    delete qObj.explanation;
-    return qObj;
-  });
+  const viewer = reqUser || { role: 'student' };
+  const sanitizedQuestions = await Promise.all(
+    exam.questions.map((q) =>
+      signUnaniQuestionMediaLinks(
+        sanitizeUnaniQuestionForStudent(q),
+        (url) => signImageForViewer(url, viewer)
+      )
+    )
+  );
 
   return {
     examId: exam._id.toString(),
@@ -907,27 +889,22 @@ async function getStudentExamById(examId, reqUser) {
     return { notFound: true };
   }
 
-  const sanitizedQuestions = (exam.questions || []).map((q) => {
-    const qObj = q.toObject ? q.toObject() : { ...q };
-    const qIdStr = qObj._id ? qObj._id.toString() : qObj.id;
-
-    // SECURITY: CRITICAL - DO NOT expose answer key or correct options or explanations
-    delete qObj.correctOption;
-    delete qObj.correctAnswer;
-    delete qObj.explanation;
-    delete qObj.__v;
-
-    return {
-      _id: qIdStr,
-      id: qIdStr,
-      question: qObj.questionText || qObj.question || '',
-      questionText: qObj.questionText || qObj.question || '',
-      options: qObj.options || { A: '', B: '', C: '', D: '' },
-      passage: qObj.passage || null,
-      imageUrl: qObj.imageUrl || null,
-      tableData: qObj.tableData || null,
-    };
-  });
+  const viewer = reqUser || { role: 'student' };
+  const sanitizedQuestions = await Promise.all(
+    (exam.questions || []).map(async (q) => {
+      const sanitized = sanitizeUnaniQuestionForStudent(q);
+      const qIdStr = sanitized._id ? sanitized._id.toString() : (sanitized.id || '');
+      const withAlias = {
+        ...sanitized,
+        _id: qIdStr,
+        id: qIdStr,
+        question: sanitized.questionText || sanitized.question || '',
+        questionText: sanitized.questionText || sanitized.question || '',
+        options: sanitized.options || { A: '', B: '', C: '', D: '' },
+      };
+      return signUnaniQuestionMediaLinks(withAlias, (url) => signImageForViewer(url, viewer));
+    })
+  );
 
   let completedCount = 0;
   if (reqUser) {
@@ -1309,12 +1286,18 @@ function formatUnaniAnswerKey(exam, result = null) {
 
     return {
       questionId: q._id ? q._id.toString() : null,
-      questionNumber: idx + 1,
+      questionNumber: q.questionNumber ?? (idx + 1),
+      questionType: q.questionType || 'standard_mcq',
       questionText: q.questionText || '',
+      questionData: q.questionData || null,
       passage: q.passage || null,
       imageUrl: q.imageUrl || null,
+      imageCaption: q.imageCaption || null,
+      optionImages: q.optionImages || null,
       tableData: q.tableData || null,
       options: options,
+      optionLabels: q.optionLabels || null,
+      optionLabelStyle: q.optionLabelStyle || null,
       correctOption: correctOption,
       correctAnswer: correctAnswer,
       selectedOption: selectedOption,
@@ -1749,9 +1732,39 @@ function renderGenerateUnaniAnswerKeyPDF(exam, user = {}, result = null, images 
           doc.fillColor('#1A202C')
              .fontSize(10)
              .font('Helvetica-Bold')
-             .text(`Q${index + 1}. ${q.questionText || ''}`, MARGIN, doc.y, { width: CONTENT_WIDTH });
+             .text(`Q${q.questionNumber ?? (index + 1)}. ${q.questionText || ''}`, MARGIN, doc.y, { width: CONTENT_WIDTH });
 
           doc.moveDown(0.2);
+
+          // Structured questionData summary (all 9 Unani formats)
+          const qData = q.questionData && typeof q.questionData === 'object' ? q.questionData : null;
+          if (qData) {
+            doc.fillColor('#2D3748').fontSize(9).font('Helvetica');
+            if (q.questionType === 'two_statement') {
+              if (qData.statement1) doc.text(`${qData.statement1Label || 'Statement I'}: ${qData.statement1}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+              if (qData.statement2) doc.text(`${qData.statement2Label || 'Statement II'}: ${qData.statement2}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+            } else if (q.questionType === 'assertion_reason') {
+              if (qData.assertion) doc.text(`${qData.assertionLabel || 'Assertion (A)'}: ${qData.assertion}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+              if (qData.reason) doc.text(`${qData.reasonLabel || 'Reason (R)'}: ${qData.reason}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+            } else if (q.questionType === 'multiple_statement' && Array.isArray(qData.statements)) {
+              for (const st of qData.statements) {
+                doc.text(`${st.label || ''}. ${st.text || ''}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+              }
+            } else if (['statement_assumption', 'statement_conclusion', 'statement_argument'].includes(q.questionType)) {
+              if (qData.mainStatement) doc.text(`Statement: ${qData.mainStatement}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+              if (Array.isArray(qData.subStatements)) {
+                for (const sub of qData.subStatements) {
+                  doc.text(`${sub.label || ''}. ${sub.text || ''}`, MARGIN + 14, doc.y, { width: CONTENT_WIDTH - 14 });
+                }
+              }
+            } else if (q.questionType === 'clinical_case' && qData.caseDescription && qData.caseDescription !== q.passage) {
+              doc.text(`Clinical Case: ${qData.caseDescription}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+            }
+            if (q.imageCaption || qData.imageCaption) {
+              doc.text(`Image Caption: ${q.imageCaption || qData.imageCaption}`, MARGIN + 10, doc.y, { width: CONTENT_WIDTH - 10 });
+            }
+            doc.moveDown(0.2);
+          }
 
           // Optional Passage
           if (q.passage) {
