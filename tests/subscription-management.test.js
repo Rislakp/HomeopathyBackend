@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const mongoose = require('mongoose');
 
 const Student = require('../models/Student');
+const User = require('../models/User');
 const Course = require('../models/Course');
 const Subscription = require('../models/Subscription');
 const SubscriptionRenewalHistory = require('../models/SubscriptionRenewalHistory');
@@ -330,4 +331,170 @@ test('Dashboard aggregations and course access gating (free allowed, expired/non
   );
   assert.equal(activeRes.statusCode, 200);
   assert.equal(activeRes.body.hasAccess, true);
+});
+
+test('checkStudentCourseAccess resolves canonical courseId (cloned batches) & getStudentSubscription falls back to legacy Student.subscription', async (t) => {
+  const studentId = new mongoose.Types.ObjectId();
+  const batchCourseObjectId = new mongoose.Types.ObjectId();
+
+  const origCourseFindById = Course.findById;
+  const origCourseFindOne = Course.findOne;
+  const origStudentFindById = Student.findById;
+  const origSubFindOne = Subscription.findOne;
+
+  t.after(() => {
+    Course.findById = origCourseFindById;
+    Course.findOne = origCourseFindOne;
+    Student.findById = origStudentFindById;
+    Subscription.findOne = origSubFindOne;
+  });
+
+  Course.findById = () => ({ select: () => ({ lean: async () => null }) });
+  Course.findOne = (query) => ({
+    select: () => ({
+      lean: async () => {
+        const ors = query?.$or || [];
+        const matched = ors.some((cond) => cond.courseId === 'CRS-BATCH-2');
+        return matched
+          ? {
+              _id: batchCourseObjectId,
+              courseId: 'CRS-BATCH-2',
+              courseTitle: 'test — Batch 2',
+              isFree: false,
+              price: 2999,
+            }
+          : null;
+      },
+    }),
+  });
+
+  // Student has legacy Student.subscription = 'Quarterly' + status = 'Active' with no Subscription doc yet
+  const legacyJoined = new Date(Date.now() - 10 * 86400000);
+  Student.findById = async () => ({
+    _id: studentId,
+    accountStatus: 'Approved',
+    status: 'Active',
+    subscription: 'Quarterly',
+    subscriptionStatus: 'None',
+    joinedDate: legacyJoined,
+  });
+  Subscription.findOne = () => ({ lean: async () => null });
+
+  const statusRes = makeRes();
+  await subscriptionController.getMySubscriptionStatus(
+    { user: { id: String(studentId) } },
+    statusRes
+  );
+  assert.equal(statusRes.statusCode, 200);
+  assert.equal(statusRes.body.data.plan, 'Quarterly');
+  assert.equal(statusRes.body.data.status, 'Active');
+
+  const batchAccessRes = makeRes();
+  await subscriptionController.checkStudentCourseAccess(
+    { params: { courseId: 'CRS-BATCH-2' }, user: { id: String(studentId) } },
+    batchAccessRes
+  );
+  assert.equal(batchAccessRes.statusCode, 200);
+  assert.equal(batchAccessRes.body.hasAccess, true);
+  assert.equal(batchAccessRes.body.reason, 'active_subscription');
+});
+
+test('adminStudentController syncs Subscription collection on createAdminStudent & updateAdminStudent', async (t) => {
+  const adminStudentController = require('../controllers/adminStudentController');
+  const studentId = new mongoose.Types.ObjectId();
+  let savedSubDoc = null;
+  let studentDoc = null;
+
+  const origStudentFindOne = Student.findOne;
+  const origStudentCreate = Student.create;
+  const origStudentFindByIdAndUpdate = Student.findByIdAndUpdate;
+  const origStudentFindOneAndUpdate = Student.findOneAndUpdate;
+  const origUserFindOne = User.findOne;
+  const origUserCreate = User.create;
+  const origUserUpdate = User.findByIdAndUpdate;
+  const origSubFindOne = Subscription.findOne;
+  const origSubSave = Subscription.prototype.save;
+  const origHistCreate = SubscriptionRenewalHistory.create;
+
+  t.after(() => {
+    Student.findOne = origStudentFindOne;
+    Student.create = origStudentCreate;
+    Student.findByIdAndUpdate = origStudentFindByIdAndUpdate;
+    Student.findOneAndUpdate = origStudentFindOneAndUpdate;
+    User.findOne = origUserFindOne;
+    User.create = origUserCreate;
+    User.findByIdAndUpdate = origUserUpdate;
+    Subscription.findOne = origSubFindOne;
+    Subscription.prototype.save = origSubSave;
+    SubscriptionRenewalHistory.create = origHistCreate;
+  });
+
+  Student.findOne = async () => null;
+  User.findOne = async () => null;
+  User.create = async (u) => ({ _id: new mongoose.Types.ObjectId(), ...u });
+  User.findByIdAndUpdate = async () => ({});
+  Student.create = async (doc) => {
+    studentDoc = {
+      _id: studentId,
+      ...doc,
+      toObject() {
+        return { ...this };
+      },
+    };
+    return studentDoc;
+  };
+  Student.findByIdAndUpdate = async (id, patch) => {
+    if (studentDoc && patch?.$set) {
+      Object.assign(studentDoc, patch.$set);
+    }
+    return studentDoc;
+  };
+  Student.findOneAndUpdate = async () => studentDoc;
+  Subscription.findOne = async () => savedSubDoc;
+  Subscription.prototype.save = async function () {
+    if (!this._id) this._id = new mongoose.Types.ObjectId();
+    savedSubDoc = this;
+    return this;
+  };
+  SubscriptionRenewalHistory.create = async (doc) => doc;
+
+  const createRes = makeRes();
+  await adminStudentController.createStudent(
+    {
+      admin: { email: 'admin@wca.test' },
+      body: {
+        name: 'test',
+        email: 'test@wca.test',
+        password: 'Password@123',
+        subscription: 'Quarterly',
+        subscriptionStartDate: '2026-12-24T00:00:00.000Z',
+        subscriptionExpiresAt: '2027-03-24T00:00:00.000Z',
+        status: 'Active',
+      },
+    },
+    createRes
+  );
+  assert.equal(createRes.statusCode, 201);
+  assert.equal(savedSubDoc.plan, 'Quarterly');
+  assert.equal(savedSubDoc.startDate.toISOString(), '2026-12-24T00:00:00.000Z');
+  assert.equal(savedSubDoc.expiryDate.toISOString(), '2027-03-24T00:00:00.000Z');
+  assert.equal(studentDoc.subscriptionStatus, 'Active');
+
+  const updateRes = makeRes();
+  await adminStudentController.updateStudent(
+    {
+      params: { id: String(studentId) },
+      admin: { email: 'admin@wca.test' },
+      body: {
+        subscription: 'Yearly',
+        subscriptionStartDate: '2026-12-24T00:00:00.000Z',
+        subscriptionExpiresAt: '2027-12-24T00:00:00.000Z',
+        status: 'Active',
+      },
+    },
+    updateRes
+  );
+  assert.equal(updateRes.statusCode, 200);
+  assert.equal(savedSubDoc.plan, 'Yearly');
+  assert.equal(savedSubDoc.expiryDate.toISOString(), '2027-12-24T00:00:00.000Z');
 });

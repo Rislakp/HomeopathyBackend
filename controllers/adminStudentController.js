@@ -3,8 +3,87 @@ const Student = require('../models/Student');
 const User = require('../models/User');
 const TestResult = require('../src/common/models/testResult.model');
 const Course = require('../models/Course');
+const Subscription = require('../models/Subscription');
 const memoryCache = require('../utils/cache');
 const { logAdminEvent } = require('../services/activityLogService');
+const {
+  upsertStudentSubscription,
+  normalizePlan,
+  computeSubscriptionState,
+} = require('../services/subscriptionService');
+
+async function syncAdminStudentSubscription({
+  studentDoc,
+  reqBody = {},
+  performedBy = 'admin',
+  isUpdate = false,
+}) {
+  if (!studentDoc || !studentDoc._id) return null;
+
+  const rawPlan =
+    reqBody.subscriptionPlan ??
+    reqBody.subscription_plan ??
+    reqBody.plan ??
+    reqBody.subscription;
+  const rawStart =
+    reqBody.subscriptionStartDate ??
+    reqBody.subscription_start_date ??
+    reqBody.startDate ??
+    reqBody.start_date;
+  const rawExpiry =
+    reqBody.subscriptionExpiresAt ??
+    reqBody.subscription_expires_at ??
+    reqBody.expiryDate ??
+    reqBody.expiry_date;
+
+  if (rawPlan === undefined && rawStart === undefined && rawExpiry === undefined) {
+    return null;
+  }
+
+  const normalizedPlan = normalizePlan(
+    rawPlan !== undefined ? rawPlan : studentDoc.subscription
+  );
+  if (!normalizedPlan) {
+    return null;
+  }
+
+  const rawPlanLower = String(rawPlan ?? '').trim().toLowerCase();
+  const isExplicitNone =
+    rawPlanLower === 'none' || rawPlanLower === 'no subscription';
+  const hasExplicitDates = Boolean(rawStart || rawExpiry);
+  if (
+    normalizedPlan === 'None' &&
+    !hasExplicitDates &&
+    !(isUpdate && isExplicitNone)
+  ) {
+    return null;
+  }
+
+  const synced = await upsertStudentSubscription(
+    studentDoc._id,
+    {
+      plan: normalizedPlan,
+      startDate: rawStart,
+      expiryDate: rawExpiry,
+      performedBy,
+    },
+    { isUpdate }
+  );
+
+  // Keep local Student object in sync for the response payload
+  studentDoc.subscription = synced.plan;
+  studentDoc.subscriptionStatus =
+    synced.status === 'Active' || synced.status === 'Expiring Soon'
+      ? 'Active'
+      : synced.status === 'Expired'
+      ? 'Expired'
+      : 'None';
+  studentDoc.subscriptionExpiresAt = synced.expiryDate
+    ? new Date(synced.expiryDate)
+    : null;
+
+  return synced;
+}
 
 /**
  * Sync registered student users from User collection into Student collection if missing
@@ -255,8 +334,8 @@ async function getAdminStudents(req, res) {
       courseQueryConditions.push({ courseTitle: { $in: [...courseTitlesToFetch] } });
     }
 
-    // Run user lookup, course lookup, and test stats concurrently
-    const [matchedUsers, matchedCourses, testStatsAgg] = await Promise.all([
+    // Run user lookup, course lookup, test stats, and subscription lookup concurrently
+    const [matchedUsers, matchedCourses, testStatsAgg, matchedSubscriptions] = await Promise.all([
       userQueryConditions.length > 0
         ? User.find({ $or: userQueryConditions })
             .select('_id email phone contactNumber dateOfBirth qualification collegeName profileImage avatar')
@@ -291,6 +370,7 @@ async function getAdminStudents(req, res) {
           },
         },
       ]),
+      Subscription.find({ studentId: { $in: studentDocIds } }).lean(),
     ]);
 
     const userMap = new Map();
@@ -309,6 +389,11 @@ async function getAdminStudents(req, res) {
     const statsMap = new Map();
     testStatsAgg.forEach((stat) => {
       if (stat._id) statsMap.set(stat._id.toString(), stat);
+    });
+
+    const subMap = new Map();
+    matchedSubscriptions.forEach((sub) => {
+      if (sub.studentId) subMap.set(sub.studentId.toString(), sub);
     });
 
     // 5. Format student response objects
@@ -360,6 +445,21 @@ async function getAdminStudents(req, res) {
       }, []);
 
       const statObj = statsMap.get(s._id.toString()) || null;
+      const subDoc = subMap.get(s._id.toString()) || null;
+      const resolvedSubPlan = subDoc?.plan || s.subscription || 'Free';
+      const resolvedSubState = subDoc
+        ? computeSubscriptionState({
+            plan: subDoc.plan,
+            expiryDate: subDoc.expiryDate,
+          })
+        : null;
+      const resolvedSubStatus = resolvedSubState
+        ? resolvedSubState.status
+        : (s.subscriptionStatus && s.subscriptionStatus !== 'None'
+            ? s.subscriptionStatus
+            : (s.status || 'Active'));
+      const resolvedSubStart = subDoc?.startDate || s.joinedDate || s.createdAt;
+      const resolvedSubExpiry = subDoc?.expiryDate || s.subscriptionExpiresAt || null;
 
       const profileImage =
         s.profileImage ||
@@ -390,10 +490,18 @@ async function getAdminStudents(req, res) {
         },
         enrolled_courses: enrolledCourses,
         subscription: {
-          status: s.status || 'Active',
-          type: s.subscription || 'Free',
+          status: resolvedSubStatus,
+          type: resolvedSubPlan,
+          plan: resolvedSubPlan,
           joined_date: s.joinedDate || s.createdAt,
+          startDate: resolvedSubStart,
+          expiryDate: resolvedSubExpiry,
+          ...(resolvedSubState ? { remainingDays: resolvedSubState.remainingDays } : {}),
         },
+        subscriptionPlan: resolvedSubPlan,
+        subscriptionStatus: resolvedSubStatus,
+        subscriptionStartDate: resolvedSubStart,
+        subscriptionExpiresAt: resolvedSubExpiry,
         account_status: s.accountStatus || 'Pending',
         is_approved: s.isApproved !== undefined ? s.isApproved : false,
         stats: {
@@ -1661,6 +1769,19 @@ async function updateAdminStudent(req, res) {
       console.warn('Notice: Sync to User model failed:', syncErr.message);
     }
 
+    let syncedSub = null;
+    try {
+      syncedSub = await syncAdminStudentSubscription({
+        studentDoc: updatedStudent,
+        reqBody: req.body,
+        performedBy: req.user?.email || req.admin?.email || 'admin',
+        isUpdate: true,
+      });
+    } catch (subSyncErr) {
+      if (subSyncErr.statusCode) throw subSyncErr;
+      console.warn('Notice: Subscription sync on student update failed:', subSyncErr.message);
+    }
+
     void logAdminEvent(req, {
       actionType: 'student_updated',
       category: 'student',
@@ -1669,11 +1790,22 @@ async function updateAdminStudent(req, res) {
       metadata: { studentId: String(updatedStudent._id), studentEmail: updatedStudent.email || '' },
     });
 
+    const responseData = updatedStudent.toObject
+      ? updatedStudent.toObject()
+      : { ...updatedStudent };
+    if (syncedSub) {
+      responseData.subscriptionStartDate = syncedSub.startDate;
+      responseData.subscriptionExpiresAt = syncedSub.expiryDate;
+      responseData.subscriptionStatus = syncedSub.status;
+      responseData.subscriptionPlan = syncedSub.plan;
+      responseData.remainingDays = syncedSub.remainingDays;
+    }
+
     // 4. Response: 200 OK with success: true, message, and updatedStudent object
     return res.status(200).json({
       success: true,
       message: 'Student details updated successfully',
-      data: updatedStudent
+      data: responseData
     });
   } catch (error) {
     if (error.statusCode) {
@@ -1796,6 +1928,19 @@ async function createAdminStudent(req, res) {
       joinedDate: new Date(),
     });
 
+    let syncedSub = null;
+    try {
+      syncedSub = await syncAdminStudentSubscription({
+        studentDoc: student,
+        reqBody: req.body,
+        performedBy: req.user?.email || req.admin?.email || 'admin',
+        isUpdate: false,
+      });
+    } catch (subSyncErr) {
+      if (subSyncErr.statusCode) throw subSyncErr;
+      console.warn('Notice: Subscription sync on student create failed:', subSyncErr.message);
+    }
+
     void logAdminEvent(req, {
       actionType: 'student_created',
       category: 'student',
@@ -1804,10 +1949,19 @@ async function createAdminStudent(req, res) {
       metadata: { studentId: String(student._id), studentEmail: student.email },
     });
 
+    const responseData = student.toObject ? student.toObject() : { ...student };
+    if (syncedSub) {
+      responseData.subscriptionStartDate = syncedSub.startDate;
+      responseData.subscriptionExpiresAt = syncedSub.expiryDate;
+      responseData.subscriptionStatus = syncedSub.status;
+      responseData.subscriptionPlan = syncedSub.plan;
+      responseData.remainingDays = syncedSub.remainingDays;
+    }
+
     return res.status(201).json({
       success: true,
       message: 'Student created successfully',
-      data: student,
+      data: responseData,
     });
   } catch (error) {
     if (error.statusCode) {

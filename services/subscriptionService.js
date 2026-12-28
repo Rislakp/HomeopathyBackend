@@ -103,9 +103,56 @@ function formatSubscriptionResponse(studentId, subDoc, now = new Date()) {
   };
 }
 
-async function getStudentSubscription(studentId, now = new Date()) {
+async function getStudentSubscription(studentId, now = new Date(), options = {}) {
   const sub = await Subscription.findOne({ studentId }).lean();
-  return formatSubscriptionResponse(studentId, sub, now);
+  if (sub) {
+    return formatSubscriptionResponse(studentId, sub, now);
+  }
+
+  let student = options.studentDoc || null;
+  if (!student && studentId && mongoose.Types.ObjectId.isValid(studentId)) {
+    const query = Student.findById(studentId);
+    if (query && typeof query.select === 'function') {
+      student = await query
+        .select('subscription subscriptionStatus subscriptionExpiresAt joinedDate status createdAt')
+        .lean();
+    } else if (query && typeof query.then === 'function') {
+      student = await query;
+    }
+  }
+
+  const plan = normalizePlan(student?.subscription);
+  if (plan && plan !== 'None') {
+    const subStatusRaw = String(student.subscriptionStatus || '').trim();
+    const accountActive =
+      student.status === 'Active' || student.status === 'Trial';
+    const hasExplicitSub =
+      subStatusRaw === 'Active' ||
+      subStatusRaw === 'Expired' ||
+      Boolean(student.subscriptionExpiresAt) ||
+      accountActive;
+
+    if (hasExplicitSub) {
+      const startDate = student.joinedDate || student.createdAt || now;
+      const expiryDate =
+        student.subscriptionExpiresAt ||
+        computeExpiryDate(new Date(startDate), plan);
+      if (expiryDate) {
+        return formatSubscriptionResponse(
+          studentId,
+          {
+            studentId,
+            plan,
+            startDate,
+            expiryDate,
+          },
+          now
+        );
+      }
+    }
+  }
+
+  return formatSubscriptionResponse(studentId, null, now);
 }
 
 async function upsertStudentSubscription(
