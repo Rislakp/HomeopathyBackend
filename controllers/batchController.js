@@ -353,6 +353,69 @@ exports.updateModuleAccess = async (req, res) => {
   }
 };
 
+// 5. PATCH /api/admin/courses/:courseId/modules/:moduleId/lessons/:lessonId/access
+exports.updateLessonAccess = async (req, res) => {
+  try {
+    const course = await findCourseByParam(req.params.courseId);
+    if (!course) {
+      return res.status(404).json({ success: false, message: 'Course not found.' });
+    }
+
+    const mod = course.modules.id(req.params.moduleId);
+    if (!mod) {
+      return res.status(404).json({ success: false, message: 'Module not found.' });
+    }
+
+    const lesson = mod.lessons.id(req.params.lessonId);
+    if (!lesson) {
+      return res.status(404).json({ success: false, message: 'Lesson not found.' });
+    }
+
+    let accessState = req.body?.accessState !== undefined
+      ? String(req.body.accessState).trim()
+      : (req.body?.isLocked === true ? 'locked' : (req.body?.isLocked === false ? 'unlocked' : ''));
+
+    if (!MODULE_ACCESS_STATES.has(accessState)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid accessState '${accessState}'. Must be unlocked, locked, or scheduled.`,
+      });
+    }
+
+    let unlockAt = null;
+    if (accessState === 'scheduled') {
+      unlockAt = parseIstUnlockAt(req.body?.unlockAt);
+      if (!unlockAt) {
+        return res.status(400).json({
+          success: false,
+          message: 'Scheduled lesson requires a valid ISO/IST unlockAt timestamp.',
+        });
+      }
+    }
+
+    const eff = resolveEffectiveModuleAccess({ accessState, unlockAt }, new Date());
+    lesson.accessState = accessState;
+    lesson.unlockAt = unlockAt;
+    lesson.isLocked = eff.isLocked;
+    await course.save();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Lesson access updated successfully.',
+      data: {
+        courseId: String(course._id),
+        moduleId: String(mod._id),
+        lessonId: String(lesson._id),
+        accessState: lesson.accessState,
+        isLocked: lesson.isLocked,
+        unlockAt: lesson.unlockAt ? formatIstIso(lesson.unlockAt) : null,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 module.exports.parseIstUnlockAt = parseIstUnlockAt;
 module.exports.formatIstIso = formatIstIso;
 module.exports.resolveEffectiveModuleAccess = resolveEffectiveModuleAccess;

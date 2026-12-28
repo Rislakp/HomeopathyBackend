@@ -36,6 +36,7 @@ router.get('/:sourceCourseId/batch-template', batchController.getBatchTemplate);
 router.post('/:sourceCourseId/clone', batchController.cloneCourseAsBatch);
 router.patch('/:courseId/publish', batchController.publishCourseBatch);
 router.patch('/:courseId/modules/:moduleId/access', batchController.updateModuleAccess);
+router.patch('/:courseId/modules/:moduleId/lessons/:lessonId/access', batchController.updateLessonAccess);
 router.get('/:id', courseController.getCourseById);
 router.put('/:id', handleUpload, courseController.updateCourse);
 router.delete('/:id', courseController.deleteCourse);

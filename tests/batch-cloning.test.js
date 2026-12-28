@@ -435,3 +435,142 @@ test('getMyCourseContent enforces unlocked, locked, future scheduled, and past s
   assert.equal(mods[3].accessState, 'unlocked');
   assert.equal(mods[3].lessons[0].videoParts.length, 1);
 });
+
+test('Lesson-wise access: updateLessonAccess persists state, cloning preserves it, and /learn redacts locked/scheduled lessons', async (t) => {
+  const courseId = new mongoose.Types.ObjectId();
+  const studentId = new mongoose.Types.ObjectId();
+  const courseDoc = buildSourceCourse(courseId);
+  const savedCourses = new Map([[String(courseId), courseDoc]]);
+  let seq = 600;
+
+  const origFindById = Course.findById;
+  const origFindOne = Course.findOne;
+  const origSave = Course.prototype.save;
+  const origCounter = Counter.findByIdAndUpdate;
+  const origStudentFindById = Student.findById;
+  const origLpFind = LessonProgress.find;
+  const origCipFind = ContentItemProgress.find;
+  const origCpFindOne = CourseProgress.findOne;
+  const origCpFindOneAndUpdate = CourseProgress.findOneAndUpdate;
+  const origCpCreate = CourseProgress.create;
+
+  t.after(() => {
+    Course.findById = origFindById;
+    Course.findOne = origFindOne;
+    Course.prototype.save = origSave;
+    Counter.findByIdAndUpdate = origCounter;
+    Student.findById = origStudentFindById;
+    LessonProgress.find = origLpFind;
+    ContentItemProgress.find = origCipFind;
+    CourseProgress.findOne = origCpFindOne;
+    CourseProgress.findOneAndUpdate = origCpFindOneAndUpdate;
+    CourseProgress.create = origCpCreate;
+  });
+
+  Counter.findByIdAndUpdate = async () => ({ _id: 'courseId', seq: seq++ });
+  Course.findById = async (id) => savedCourses.get(String(id)) || null;
+  Course.findOne = () => ({
+    select: () => ({ lean: async () => ({ _id: courseId, courseId: 'CRS-000101', courseTitle: 'AIAPGET Foundation' }) }),
+    lean: async () => ({ _id: courseId, courseId: 'CRS-000101', courseTitle: 'AIAPGET Foundation' }),
+    then: (resolve, reject) => Promise.resolve(null).then(resolve, reject),
+  });
+  Course.prototype.save = async function () {
+    if (!this._id) this._id = new mongoose.Types.ObjectId();
+    savedCourses.set(String(this._id), this);
+    return this;
+  };
+  Student.findById = () => ({
+    lean: async () => ({
+      _id: studentId,
+      name: 'Student',
+      status: 'Active',
+      isApproved: true,
+      subscriptionStatus: 'Active',
+      courseRef: courseId,
+      courseIds: [String(courseId)],
+    }),
+    then: (resolve, reject) => Promise.resolve({
+      _id: studentId,
+      name: 'Student',
+      status: 'Active',
+      isApproved: true,
+      subscriptionStatus: 'Active',
+      courseRef: courseId,
+      courseIds: [String(courseId)],
+    }).then(resolve, reject),
+  });
+  LessonProgress.find = async () => [];
+  ContentItemProgress.find = () => ({ lean: async () => [] });
+  CourseProgress.findOne = () => ({ lean: async () => null });
+  CourseProgress.findOneAndUpdate = async () => ({});
+  CourseProgress.create = async (doc) => doc;
+
+  const m1Id = String(courseDoc.modules[0]._id);
+  const l1Id = String(courseDoc.modules[0].lessons[0]._id);
+  const m2Id = String(courseDoc.modules[1]._id);
+  const l2Id = String(courseDoc.modules[1].lessons[0]._id);
+
+  // 1. Lock Lesson 1 inside unlocked Module 1
+  const lockRes = makeRes();
+  await batchController.updateLessonAccess(
+    {
+      params: { courseId: String(courseId), moduleId: m1Id, lessonId: l1Id },
+      body: { accessState: 'locked' },
+    },
+    lockRes
+  );
+  assert.equal(lockRes.statusCode, 200);
+  assert.equal(lockRes.body.data.accessState, 'locked');
+  assert.equal(lockRes.body.data.isLocked, true);
+  assert.equal(courseDoc.modules[0].lessons[0].isLocked, true);
+
+  // 2. Schedule Lesson 2 in IST inside unlocked Module 2
+  const schedRes = makeRes();
+  await batchController.updateLessonAccess(
+    {
+      params: { courseId: String(courseId), moduleId: m2Id, lessonId: l2Id },
+      body: { accessState: 'scheduled', unlockAt: '2028-01-15T09:00:00' },
+    },
+    schedRes
+  );
+  assert.equal(schedRes.statusCode, 200);
+  assert.equal(schedRes.body.data.accessState, 'scheduled');
+  assert.equal(schedRes.body.data.isLocked, true);
+
+  // 3. Clone course -> preserves lesson lock/access states & S3 keys
+  const cloneRes = makeRes();
+  await batchController.cloneCourseAsBatch(
+    {
+      params: { sourceCourseId: String(courseId) },
+      body: { courseTitle: 'Cloned Lesson Locks', bulkAccessMode: 'all_unlocked' },
+    },
+    cloneRes
+  );
+  assert.equal(cloneRes.statusCode, 201);
+  const cloned = savedCourses.get(cloneRes.body.data.batchId);
+  assert.equal(cloned.modules[0].lessons[0].accessState, 'locked');
+  assert.equal(cloned.modules[0].lessons[0].isLocked, true);
+  assert.equal(cloned.modules[0].lessons[0].videoS3Key, 'videos/shared-organon-1.mp4');
+  assert.equal(cloned.modules[1].lessons[0].accessState, 'scheduled');
+
+  // 4. Student /learn redacts locked Lesson 1 & future-scheduled Lesson 2 even though Modules 1 & 2 are unlocked
+  const learnRes = makeRes();
+  await studentCurriculumController.getMyCourseContent(
+    {
+      params: { courseId: String(courseId) },
+      user: { id: String(studentId), studentId: String(studentId), role: 'student', courseRef: String(courseId) },
+    },
+    learnRes
+  );
+  assert.equal(learnRes.statusCode, 200);
+  const mods = learnRes.body.data.course.modules;
+  assert.equal(mods[0].isLocked, false);
+  assert.equal(mods[0].lessons[0].isLocked, true);
+  assert.equal(mods[0].lessons[0].accessState, 'locked');
+  assert.equal(mods[0].lessons[0].videoParts.length, 0);
+  assert.equal(mods[0].lessons[0].pdfNotes.length, 0);
+  assert.equal(mods[1].isLocked, false);
+  assert.equal(mods[1].lessons[0].isLocked, true);
+  assert.equal(mods[1].lessons[0].accessState, 'scheduled');
+  assert.equal(mods[1].lessons[0].videoParts.length, 0);
+});

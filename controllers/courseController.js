@@ -806,6 +806,13 @@ const result = {
       return (!isMediaOrRecordingUrl(raw) && isMeetingUrlOrSlug(raw)) ? raw : '';
     })(),
     status: lessonObj.status || lesson.status || 'Published',
+    accessState: lessonObj.accessState || lesson.accessState || 'unlocked',
+    isLocked: Boolean(
+      lessonObj.isLocked === true ||
+      lesson.isLocked === true ||
+      (lessonObj.accessState || lesson.accessState) === 'locked'
+    ),
+    unlockAt: lessonObj.unlockAt || lesson.unlockAt || null,
     storageProvider: effectiveStorage,
     s3Key: effectiveS3Key,
     videoS3Key: effectiveS3Key,

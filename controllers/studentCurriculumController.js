@@ -1021,7 +1021,22 @@ const getMyCourseContent = async (req, res) => {
         const eff = resolveEffectiveModuleAccess(mod, now);
         const lockedForStudent = !isStaff && eff.isLocked;
         const lessons = (mod.lessons || []).map((les) => {
-          if (!lockedForStudent) return les;
+          const lesEff = resolveEffectiveModuleAccess(les, now);
+          const lessonLockedForStudent = lockedForStudent || (!isStaff && lesEff.isLocked);
+          const resolvedAccessState = lockedForStudent ? eff.effectiveState : lesEff.effectiveState;
+          const resolvedUnlockAt = lesEff.unlockAt
+            ? formatIstIso(lesEff.unlockAt)
+            : (eff.unlockAt ? formatIstIso(eff.unlockAt) : null);
+
+          if (!lessonLockedForStudent) {
+            return {
+              ...les,
+              accessState: resolvedAccessState,
+              configuredAccessState: lesEff.configuredState,
+              unlockAt: resolvedUnlockAt,
+              isLocked: false,
+            };
+          }
           return {
             ...les,
             videoUrl: '',
@@ -1039,6 +1054,9 @@ const getMyCourseContent = async (req, res) => {
             pdfNotes: [],
             assignments: [],
             attachments: [],
+            accessState: resolvedAccessState,
+            configuredAccessState: lesEff.configuredState,
+            unlockAt: resolvedUnlockAt,
             isLocked: true,
           };
         });

@@ -185,6 +185,19 @@ const lessonSchema = new mongoose.Schema({
     enum: ['Published', 'Draft'],
     default: 'Published',
   },
+  accessState: {
+    type: String,
+    enum: ['unlocked', 'locked', 'scheduled'],
+    default: 'unlocked',
+  },
+  isLocked: {
+    type: Boolean,
+    default: false,
+  },
+  unlockAt: {
+    type: Date,
+    default: null,
+  },
 }, {
   timestamps: true,
 });
