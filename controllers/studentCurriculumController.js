@@ -7,6 +7,7 @@ const ContentItemProgress = require('../models/ContentItemProgress');
 const { HeadObjectCommand } = require('@aws-sdk/client-s3');
 const { s3Client, bucket } = require('../config/s3');
 const { verifyStudentCourseAccess } = require('../utils/courseAccessHelper');
+const { resolveEffectiveModuleAccess, formatIstIso } = require('../utils/moduleAccessHelper');
 const { logActivity } = require('../utils/activityLogger');
 const { signS3Reference, normalizeS3Reference, resolveMediaRecord } = require('../utils/s3MediaSigner');
 const { calculateCourseTotalDurationMinutes } = require('../utils/courseDurationHelper');
@@ -728,8 +729,7 @@ const getMyCourses = async (req, res) => {
       courses = await Course.find({ status: 'Published' }).sort({ createdAt: -1 });
     } else {
       // ── Multi-course: build OR query from all enrolled course IDs ────────────
-      const { resolveEffectiveModuleAccess, formatIstIso } = require('./batchController');
-const { getStudentEnrolledCourseIds } = require('../utils/courseAccessHelper');
+      const { getStudentEnrolledCourseIds } = require('../utils/courseAccessHelper');
       const { rawIds, objectIds } = getStudentEnrolledCourseIds(student || {
         courseId: req.user?.courseId,
         courseRef: req.user?.courseRef,

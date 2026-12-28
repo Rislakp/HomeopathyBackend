@@ -4,9 +4,14 @@ const mongoose = require('mongoose');
 
 const Course = require('../models/Course');
 const Counter = require('../models/Counter');
+const Student = require('../models/Student');
+const LessonProgress = require('../models/LessonProgress');
+const ContentItemProgress = require('../models/ContentItemProgress');
+const CourseProgress = require('../models/CourseProgress');
 const s3Service = require('../services/s3Service');
 const batchController = require('../controllers/batchController');
 const courseController = require('../controllers/courseController');
+const studentCurriculumController = require('../controllers/studentCurriculumController');
 const { safeDeleteUnreferencedS3Keys } = require('../utils/courseMediaRefHelper');
 
 function makeRes() {
@@ -272,4 +277,161 @@ test('Safe media deletion skips S3 keys still referenced by another batch and de
   );
   assert.equal(secondPass.deleted.length, 2);
   assert.deepEqual(deletedKeys, ['videos/shared-organon-1.mp4', 'pdfs/shared-notes-1.pdf']);
+});
+
+test('getMyCourseContent enforces unlocked, locked, future scheduled, and past scheduled modules without ReferenceError', async (t) => {
+  const courseId = new mongoose.Types.ObjectId();
+  const studentId = new mongoose.Types.ObjectId();
+  const futureUnlock = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  const pastUnlock = new Date(Date.now() - 24 * 60 * 60 * 1000);
+
+  const courseDoc = new Course({
+    _id: courseId,
+    courseId: 'CRS-000555',
+    courseTitle: 'Drip Test Batch',
+    instructor: 'Dr. Kent',
+    price: 1999,
+    status: 'Published',
+    isDraft: false,
+    modules: [
+      {
+        _id: new mongoose.Types.ObjectId(),
+        moduleName: 'M1 Unlocked',
+        accessState: 'unlocked',
+        lessons: [{
+          _id: new mongoose.Types.ObjectId(),
+          lessonTitle: 'L1',
+          lessonType: 'Recorded Video',
+          videoUrl: 'https://cdn.example.com/v1.mp4',
+          videoParts: [{ title: 'V1', url: 'https://cdn.example.com/v1.mp4' }],
+        }],
+      },
+      {
+        _id: new mongoose.Types.ObjectId(),
+        moduleName: 'M2 Locked',
+        accessState: 'locked',
+        lessons: [{
+          _id: new mongoose.Types.ObjectId(),
+          lessonTitle: 'L2',
+          lessonType: 'Recorded Video',
+          videoUrl: 'https://cdn.example.com/v2.mp4',
+          videoParts: [{ title: 'V2', url: 'https://cdn.example.com/v2.mp4' }],
+          pdfNotes: [{ title: 'P2', url: 'https://cdn.example.com/p2.pdf' }],
+        }],
+      },
+      {
+        _id: new mongoose.Types.ObjectId(),
+        moduleName: 'M3 Scheduled Future',
+        accessState: 'scheduled',
+        unlockAt: futureUnlock,
+        lessons: [{
+          _id: new mongoose.Types.ObjectId(),
+          lessonTitle: 'L3',
+          lessonType: 'Recorded Video',
+          videoUrl: 'https://cdn.example.com/v3.mp4',
+          videoParts: [{ title: 'V3', url: 'https://cdn.example.com/v3.mp4' }],
+        }],
+      },
+      {
+        _id: new mongoose.Types.ObjectId(),
+        moduleName: 'M4 Scheduled Past',
+        accessState: 'scheduled',
+        unlockAt: pastUnlock,
+        lessons: [{
+          _id: new mongoose.Types.ObjectId(),
+          lessonTitle: 'L4',
+          lessonType: 'Recorded Video',
+          videoUrl: 'https://cdn.example.com/v4.mp4',
+          videoParts: [{ title: 'V4', url: 'https://cdn.example.com/v4.mp4' }],
+        }],
+      },
+    ],
+  });
+
+  const origCourseFindById = Course.findById;
+  const origCourseFindOne = Course.findOne;
+  const origStudentFindById = Student.findById;
+  const origLpFind = LessonProgress.find;
+  const origCipFind = ContentItemProgress.find;
+  const origCpFindOne = CourseProgress.findOne;
+  const origCpFindOneAndUpdate = CourseProgress.findOneAndUpdate;
+  const origCpCreate = CourseProgress.create;
+
+  t.after(() => {
+    Course.findById = origCourseFindById;
+    Course.findOne = origCourseFindOne;
+    Student.findById = origStudentFindById;
+    LessonProgress.find = origLpFind;
+    ContentItemProgress.find = origCipFind;
+    CourseProgress.findOne = origCpFindOne;
+    CourseProgress.findOneAndUpdate = origCpFindOneAndUpdate;
+    CourseProgress.create = origCpCreate;
+  });
+
+  Course.findById = async () => courseDoc;
+  Course.findOne = () => ({
+    select: () => ({ lean: async () => ({ _id: courseId, courseId: 'CRS-000555', courseTitle: 'Drip Test Batch' }) }),
+    lean: async () => ({ _id: courseId, courseId: 'CRS-000555', courseTitle: 'Drip Test Batch' }),
+    then: (resolve, reject) => Promise.resolve({ _id: courseId, courseId: 'CRS-000555', courseTitle: 'Drip Test Batch' }).then(resolve, reject),
+  });
+  Student.findById = () => ({
+    lean: async () => ({
+      _id: studentId,
+      name: 'Student One',
+      status: 'Active',
+      isApproved: true,
+      subscriptionStatus: 'Active',
+      courseRef: courseId,
+      courseIds: [String(courseId)],
+    }),
+    then: (resolve, reject) => Promise.resolve({
+      _id: studentId,
+      name: 'Student One',
+      status: 'Active',
+      isApproved: true,
+      subscriptionStatus: 'Active',
+      courseRef: courseId,
+      courseIds: [String(courseId)],
+    }).then(resolve, reject),
+  });
+  LessonProgress.find = async () => [];
+  ContentItemProgress.find = () => ({ lean: async () => [] });
+  CourseProgress.findOne = () => ({ lean: async () => null });
+  CourseProgress.findOneAndUpdate = async () => ({});
+  CourseProgress.create = async (doc) => doc;
+
+  const res = makeRes();
+  await studentCurriculumController.getMyCourseContent(
+    {
+      params: { courseId: String(courseId) },
+      user: { id: String(studentId), studentId: String(studentId), role: 'student', courseRef: String(courseId) },
+    },
+    res
+  );
+
+  assert.equal(res.statusCode, 200);
+  const mods = res.body.data.course.modules;
+  assert.equal(mods.length, 4);
+
+  // M1 unlocked
+  assert.equal(mods[0].isLocked, false);
+  assert.equal(mods[0].accessState, 'unlocked');
+  assert.equal(mods[0].lessons[0].videoParts.length, 1);
+
+  // M2 locked -> redacted
+  assert.equal(mods[1].isLocked, true);
+  assert.equal(mods[1].accessState, 'locked');
+  assert.equal(mods[1].lessons[0].videoUrl, '');
+  assert.equal(mods[1].lessons[0].videoParts.length, 0);
+  assert.equal(mods[1].lessons[0].pdfNotes.length, 0);
+
+  // M3 future scheduled -> redacted
+  assert.equal(mods[2].isLocked, true);
+  assert.equal(mods[2].accessState, 'scheduled');
+  assert.equal(mods[2].lessons[0].videoParts.length, 0);
+
+  // M4 past scheduled -> unlocked
+  assert.equal(mods[3].isLocked, false);
+  assert.equal(mods[3].accessState, 'unlocked');
+  assert.equal(mods[3].lessons[0].videoParts.length, 1);
 });
