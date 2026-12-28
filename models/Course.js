@@ -372,6 +372,34 @@ courseSchema.pre('save', function(next) {
   } else if (this.status === 'Published') {
     this.isDraft = false;
   }
+  if (Array.isArray(this.modules)) {
+    const nowMs = Date.now();
+    for (const mod of this.modules) {
+      if (!mod) continue;
+      if (mod.accessState !== 'scheduled') {
+        mod.unlockAt = null;
+      }
+      if (Array.isArray(mod.lessons)) {
+        for (const les of mod.lessons) {
+          if (!les) continue;
+          if (les.accessState === 'locked') {
+            les.isLocked = true;
+            les.unlockAt = null;
+          } else if (les.accessState === 'scheduled') {
+            const unlockMs = les.unlockAt ? new Date(les.unlockAt).getTime() : NaN;
+            les.isLocked = Number.isNaN(unlockMs) ? true : nowMs < unlockMs;
+          } else if (les.isLocked === true) {
+            les.accessState = 'locked';
+            les.unlockAt = null;
+          } else {
+            les.accessState = 'unlocked';
+            les.isLocked = false;
+            les.unlockAt = null;
+          }
+        }
+      }
+    }
+  }
   next();
 });
 
