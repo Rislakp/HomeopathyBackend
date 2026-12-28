@@ -728,7 +728,8 @@ const getMyCourses = async (req, res) => {
       courses = await Course.find({ status: 'Published' }).sort({ createdAt: -1 });
     } else {
       // ── Multi-course: build OR query from all enrolled course IDs ────────────
-      const { getStudentEnrolledCourseIds } = require('../utils/courseAccessHelper');
+      const { resolveEffectiveModuleAccess, formatIstIso } = require('./batchController');
+const { getStudentEnrolledCourseIds } = require('../utils/courseAccessHelper');
       const { rawIds, objectIds } = getStudentEnrolledCourseIds(student || {
         courseId: req.user?.courseId,
         courseRef: req.user?.courseRef,
@@ -764,17 +765,18 @@ const getMyCourses = async (req, res) => {
           $and: [
             { $or: queryOr },
             { status: new RegExp('^published$', 'i') },
+            { isDraft: { $ne: true } },
           ]
         });
       }
 
       if (!courses || courses.length === 0) {
-        courses = await Course.find({ status: new RegExp('^published$', 'i') }).sort({ createdAt: -1 });
+        courses = await Course.find({ status: new RegExp('^published$', 'i'), isDraft: { $ne: true } }).sort({ createdAt: -1 });
       }
     }
 
     if (!isStaff && (!courses || courses.length === 0)) {
-      courses = await Course.find({ status: new RegExp('^published$', 'i') }).sort({ createdAt: -1 }).limit(1);
+      courses = await Course.find({ status: new RegExp('^published$', 'i'), isDraft: { $ne: true } }).sort({ createdAt: -1 }).limit(1);
     }
 
     const formatted = await Promise.all(courses.map(async (c) => {
@@ -900,7 +902,7 @@ const getMyCourseContent = async (req, res) => {
       });
     }
 
-    if (!isStaff && String(course.status || '').toLowerCase() !== 'published') {
+    if (!isStaff && (course.isDraft === true || String(course.status || '').toLowerCase() !== 'published')) {
       return res.status(404).json({
         success: false,
         message: 'Course not found',
@@ -1011,8 +1013,47 @@ const getMyCourseContent = async (req, res) => {
       };
     }
 
-    // 3. Format full curriculum with absolute URLs and attached progress
-    const formattedCourse = await addSignedS3MediaUrls(formatCourseForStudent(course));
+    // 3. Format full curriculum with module access/drip gating BEFORE signing S3 URLs
+    const now = new Date();
+    const rawFormatted = formatCourseForStudent(course);
+    if (Array.isArray(rawFormatted.modules)) {
+      rawFormatted.modules = rawFormatted.modules.map((mod) => {
+        const eff = resolveEffectiveModuleAccess(mod, now);
+        const lockedForStudent = !isStaff && eff.isLocked;
+        const lessons = (mod.lessons || []).map((les) => {
+          if (!lockedForStudent) return les;
+          return {
+            ...les,
+            videoUrl: '',
+            fileUrl: '',
+            documentUrl: '',
+            pdfUrl: '',
+            url: '',
+            path: '',
+            meetingUrl: '',
+            hlsMasterUrl: '',
+            videoS3Key: '',
+            s3Key: '',
+            m4vS3Key: '',
+            videoParts: [],
+            pdfNotes: [],
+            assignments: [],
+            attachments: [],
+            isLocked: true,
+          };
+        });
+        return {
+          ...mod,
+          accessState: eff.effectiveState,
+          configuredAccessState: eff.configuredState,
+          unlockAt: eff.unlockAt ? formatIstIso(eff.unlockAt) : null,
+          isLocked: lockedForStudent,
+          lessons,
+        };
+      });
+    }
+
+    const formattedCourse = await addSignedS3MediaUrls(rawFormatted);
     if (Array.isArray(formattedCourse.modules)) {
       formattedCourse.modules = formattedCourse.modules.map((mod) => ({
         ...mod,

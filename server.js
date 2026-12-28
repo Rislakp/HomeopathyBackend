@@ -181,7 +181,14 @@ app.options('*', cors(corsOptionsDelegate));
 // Body Parser Middleware (Must be registered before any routes are defined)
 // JSON is for metadata and answers, not media. Multipart uploads are handled
 // by multer and retain their own route-specific file-size limits.
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({
+  limit: '2mb',
+  verify: (req, res, buf) => {
+    if (req.originalUrl && req.originalUrl.includes('/payments/webhook')) {
+      req.rawBody = buf;
+    }
+  },
+}));
 app.use(express.urlencoded({ limit: '1mb', extended: true }));
 
 
@@ -322,7 +329,12 @@ app.post('/api/webhooks/mediaconvert', require('./controllers/s3UploadController
 app.use('/courses', require('./routes/studentCurriculumRoutes'));
 app.use('/api/courses', require('./routes/courseRoutes'));
 app.use('/api/v1/courses', require('./routes/courseRoutes'));
+const { requireAdmin } = require('./middleware/rbac');
+const batchController = require('./controllers/batchController');
+app.post('/api/admin/batches', requireAdmin, batchController.cloneCourseAsBatch);
+app.post('/api/v1/admin/batches', requireAdmin, batchController.cloneCourseAsBatch);
 app.use('/api/admin/courses', require('./routes/adminCourseRoutes'));
+app.use('/api/v1/admin/courses', require('./routes/adminCourseRoutes'));
 app.use('/api/v1/demo-videos', require('./routes/demoVideoRoutes'));
 app.use('/api/demo-videos', require('./routes/demoVideoRoutes'));
 // Subscriptions and Plans
@@ -340,6 +352,10 @@ app.use('/api/v1', require('./routes/recordingRoutes'));
 
 const unaniSubscriptionRoutes = require('./src/unani/subscriptions/routes/unaniSubscription.routes');
 app.use(unaniSubscriptionRoutes);
+
+// Dedicated Subscription Management & Payment APIs (mounted before student/admin catch-alls)
+app.use(require('./routes/subscriptionManagementRoutes'));
+app.use(require('./routes/paymentRoutes'));
 
 // Student Faculty routes (public/student access)
 const studentFacultyRoutes = require('./routes/studentFacultyRoutes');
@@ -437,6 +453,7 @@ const startServer = async () => {
     // so we do not need a redundant socket cut that races with large uploads.
     // Safety net: finish/retry iOS MP4 conversions even if the MediaConvert webhook is not set up.
     require('./services/iosMp4Sweeper').startIosMp4Sweeper();
+    require('./services/subscriptionSweeper').startSubscriptionSweeper();
 
     server.timeout = 0;
     server.keepAliveTimeout = 65000;

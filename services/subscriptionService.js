@@ -1,0 +1,370 @@
+const mongoose = require('mongoose');
+const Student = require('../models/Student');
+const Subscription = require('../models/Subscription');
+const SubscriptionRenewalHistory = require('../models/SubscriptionRenewalHistory');
+const { createSubscriptionNotification } = require('./notificationService');
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+const PLAN_MONTHS = Object.freeze({
+  Quarterly: 3,
+  'Half Yearly': 6,
+  Yearly: 12,
+});
+
+function normalizePlan(rawPlan) {
+  if (!rawPlan) return 'None';
+  const clean = String(rawPlan).trim().toLowerCase().replace(/[_-]+/g, ' ');
+  if (clean === 'quarterly') return 'Quarterly';
+  if (clean === 'half yearly' || clean === 'halfyearly' || clean === 'semi annual') return 'Half Yearly';
+  if (clean === 'yearly' || clean === 'annual') return 'Yearly';
+  if (clean === 'none' || clean === 'free') return 'None';
+  return null;
+}
+
+function addDays(date, days) {
+  const d = new Date(date.getTime());
+  d.setUTCDate(d.getUTCDate() + days);
+  return d;
+}
+
+function computeExpiryDate(startDate, plan) {
+  const months = PLAN_MONTHS[plan];
+  if (!months) return null;
+  const d = new Date(startDate.getTime());
+  d.setUTCMonth(d.getUTCMonth() + months);
+  return d;
+}
+
+function computeSubscriptionState({ plan, expiryDate, now = new Date() }) {
+  if (!plan || plan === 'None' || !expiryDate) {
+    return { status: 'No Subscription', remainingDays: 0 };
+  }
+  const exp = new Date(expiryDate);
+  if (Number.isNaN(exp.getTime())) {
+    return { status: 'No Subscription', remainingDays: 0 };
+  }
+  const diffMs = exp.getTime() - now.getTime();
+  if (diffMs < 0) {
+    return { status: 'Expired', remainingDays: 0 };
+  }
+  const remainingDays = Math.ceil(diffMs / MS_PER_DAY);
+  if (remainingDays <= 7) {
+    return { status: 'Expiring Soon', remainingDays };
+  }
+  return { status: 'Active', remainingDays };
+}
+
+function mapToStudentSubscriptionStatus(subStatus) {
+  if (subStatus === 'Active' || subStatus === 'Expiring Soon') return 'Active';
+  if (subStatus === 'Expired') return 'Expired';
+  return 'None';
+}
+
+async function syncStudentSubscriptionFields(studentId, subDoc) {
+  if (!studentId || !mongoose.Types.ObjectId.isValid(studentId)) return;
+  const plan = subDoc?.plan || 'None';
+  const status = mapToStudentSubscriptionStatus(subDoc?.status || 'No Subscription');
+  const expiresAt = subDoc?.expiryDate || null;
+
+  await Student.findByIdAndUpdate(studentId, {
+    $set: {
+      subscription: plan,
+      subscriptionStatus: status,
+      subscriptionExpiresAt: expiresAt,
+    },
+  });
+}
+
+function formatSubscriptionResponse(studentId, subDoc, now = new Date()) {
+  if (!subDoc) {
+    return {
+      studentId: String(studentId),
+      plan: 'None',
+      startDate: null,
+      expiryDate: null,
+      status: 'No Subscription',
+      remainingDays: 0,
+    };
+  }
+  const state = computeSubscriptionState({
+    plan: subDoc.plan,
+    expiryDate: subDoc.expiryDate,
+    now,
+  });
+  return {
+    subscriptionId: subDoc._id ? String(subDoc._id) : null,
+    studentId: String(subDoc.studentId || studentId),
+    plan: subDoc.plan || 'None',
+    startDate: subDoc.startDate || null,
+    expiryDate: subDoc.expiryDate || null,
+    status: state.status,
+    remainingDays: state.remainingDays,
+  };
+}
+
+async function getStudentSubscription(studentId, now = new Date()) {
+  const sub = await Subscription.findOne({ studentId }).lean();
+  return formatSubscriptionResponse(studentId, sub, now);
+}
+
+async function upsertStudentSubscription(
+  studentId,
+  { plan: rawPlan, startDate: rawStart, expiryDate: rawExpiry, paymentMethod = 'Manual', transactionRef = '', performedBy = 'admin' },
+  { isUpdate = false, now = new Date() } = {}
+) {
+  const plan = normalizePlan(rawPlan);
+  if (!plan) {
+    const err = new Error(`Invalid plan '${rawPlan}'. Must be Quarterly, Half Yearly, Yearly, or None.`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  let sub = await Subscription.findOne({ studentId });
+  if (isUpdate && !sub) {
+    sub = new Subscription({ studentId });
+  }
+  if (!sub) {
+    sub = new Subscription({ studentId });
+  }
+
+  if (plan === 'None') {
+    sub.plan = 'None';
+    sub.startDate = null;
+    sub.expiryDate = null;
+    sub.status = 'No Subscription';
+    sub.remainingDays = 0;
+    sub.lastStatusSyncedAt = now;
+    await sub.save();
+    await syncStudentSubscriptionFields(studentId, sub);
+    return formatSubscriptionResponse(studentId, sub, now);
+  }
+
+  const startDate = rawStart ? new Date(rawStart) : new Date(now.getTime());
+  const expiryDate = rawExpiry ? new Date(rawExpiry) : computeExpiryDate(startDate, plan);
+  if (Number.isNaN(startDate.getTime()) || !expiryDate || Number.isNaN(expiryDate.getTime())) {
+    const err = new Error('Invalid startDate or expiryDate.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const state = computeSubscriptionState({ plan, expiryDate, now });
+  sub.plan = plan;
+  sub.startDate = startDate;
+  sub.expiryDate = expiryDate;
+  sub.status = state.status;
+  sub.remainingDays = state.remainingDays;
+  sub.lastStatusSyncedAt = now;
+  await sub.save();
+
+  await syncStudentSubscriptionFields(studentId, sub);
+
+  await SubscriptionRenewalHistory.create({
+    studentId,
+    subscriptionId: sub._id,
+    plan,
+    startDate,
+    expiryDate,
+    paymentStatus: 'Paid',
+    paymentMethod: paymentMethod || 'Manual',
+    transactionRef: transactionRef || '',
+    renewalDate: now,
+    actionType: isUpdate ? 'updated' : 'created',
+    performedBy,
+  });
+
+  return formatSubscriptionResponse(studentId, sub, now);
+}
+
+async function renewStudentSubscription(
+  studentId,
+  {
+    plan: rawPlan,
+    paymentStatus = 'Paid',
+    paymentMethod = 'Manual',
+    transactionRef = '',
+    renewalDate: rawRenewalDate,
+    expiryDate: rawExplicitExpiry,
+    performedBy = 'admin',
+  },
+  now = new Date()
+) {
+  const plan = normalizePlan(rawPlan);
+  if (!plan || plan === 'None') {
+    const err = new Error(`Invalid renewal plan '${rawPlan}'. Must be Quarterly, Half Yearly, or Yearly.`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (!['Paid', 'Pending', 'Failed'].includes(paymentStatus)) {
+    const err = new Error(`Invalid paymentStatus '${paymentStatus}'. Must be Paid, Pending, or Failed.`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const renewalDate = rawRenewalDate ? new Date(rawRenewalDate) : new Date(now.getTime());
+  let sub = await Subscription.findOne({ studentId });
+
+  // NEVER activate or extend on Pending or Failed payment; still record append-only history
+  if (paymentStatus !== 'Paid') {
+    const history = await SubscriptionRenewalHistory.create({
+      studentId,
+      subscriptionId: sub?._id || null,
+      plan,
+      startDate: sub?.startDate || null,
+      expiryDate: sub?.expiryDate || null,
+      paymentStatus,
+      paymentMethod: paymentMethod || 'Online',
+      transactionRef: transactionRef || '',
+      renewalDate,
+      actionType: paymentStatus === 'Pending' ? 'payment_pending' : 'payment_failed',
+      performedBy,
+    });
+    return {
+      activated: false,
+      subscription: formatSubscriptionResponse(studentId, sub, now),
+      history,
+    };
+  }
+
+  // Renewal date rule:
+  // If current subscription is unexpired -> new startDate = currentExpiryDate + 1 day
+  // If expired or no subscription -> new startDate = renewalDate
+  let newStartDate = new Date(renewalDate.getTime());
+  if (sub && sub.plan !== 'None' && sub.expiryDate) {
+    const currentState = computeSubscriptionState({
+      plan: sub.plan,
+      expiryDate: sub.expiryDate,
+      now: renewalDate,
+    });
+    if (currentState.status !== 'Expired' && currentState.status !== 'No Subscription') {
+      newStartDate = addDays(new Date(sub.expiryDate), 1);
+    }
+  }
+
+  const newExpiryDate = rawExplicitExpiry
+    ? new Date(rawExplicitExpiry)
+    : computeExpiryDate(newStartDate, plan);
+
+  if (!sub) {
+    sub = new Subscription({ studentId });
+  }
+
+  const nextState = computeSubscriptionState({
+    plan,
+    expiryDate: newExpiryDate,
+    now,
+  });
+
+  sub.plan = plan;
+  sub.startDate = newStartDate;
+  sub.expiryDate = newExpiryDate;
+  sub.status = nextState.status;
+  sub.remainingDays = nextState.remainingDays;
+  sub.lastStatusSyncedAt = now;
+  await sub.save();
+
+  await syncStudentSubscriptionFields(studentId, sub);
+
+  const history = await SubscriptionRenewalHistory.create({
+    studentId,
+    subscriptionId: sub._id,
+    plan,
+    startDate: newStartDate,
+    expiryDate: newExpiryDate,
+    paymentStatus: 'Paid',
+    paymentMethod: paymentMethod || 'Manual',
+    transactionRef: transactionRef || '',
+    renewalDate,
+    actionType: 'renewed',
+    performedBy,
+  });
+
+  const student = await Student.findById(studentId).select('name fcmToken').lean();
+  await createSubscriptionNotification({
+    type: 'Subscription Renewed Successfully',
+    studentId,
+    subscriptionId: sub._id,
+    title: 'Subscription Renewed',
+    message: `${student?.name || 'Student'} renewed ${plan} plan until ${newExpiryDate.toISOString().slice(0, 10)}.`,
+    fcmToken: student?.fcmToken || '',
+    metadata: { plan, expiryDate: newExpiryDate.toISOString(), transactionRef },
+  });
+
+  return {
+    activated: true,
+    subscription: formatSubscriptionResponse(studentId, sub, now),
+    history,
+  };
+}
+
+function resolveAutoReminderType(state) {
+  if (state.status === 'Expired') return 'Subscription Expired';
+  if (state.status === 'Expiring Soon') {
+    if (state.remainingDays <= 1) return '1 Day Remaining';
+    if (state.remainingDays <= 3) return '3 Days Remaining';
+    if (state.remainingDays <= 7) return '7 Days Remaining';
+  }
+  return null;
+}
+
+async function syncAllSubscriptionStatuses({ now = new Date() } = {}) {
+  const subs = await Subscription.find({ plan: { $ne: 'None' } });
+  let updatedCount = 0;
+  let notificationsCreated = 0;
+
+  for (const sub of subs) {
+    const state = computeSubscriptionState({
+      plan: sub.plan,
+      expiryDate: sub.expiryDate,
+      now,
+    });
+    const changed = sub.status !== state.status || sub.remainingDays !== state.remainingDays;
+    sub.status = state.status;
+    sub.remainingDays = state.remainingDays;
+    sub.lastStatusSyncedAt = now;
+    if (changed) {
+      await sub.save();
+      await syncStudentSubscriptionFields(sub.studentId, sub);
+      updatedCount += 1;
+    }
+
+    const reminderType = resolveAutoReminderType(state);
+    if (reminderType && sub.expiryDate) {
+      const cycleKey = new Date(sub.expiryDate).toISOString().slice(0, 10);
+      const dedupeKey = `${sub.studentId}:${cycleKey}:${reminderType}`;
+      const student = await Student.findById(sub.studentId).select('name fcmToken').lean();
+      const notifRes = await createSubscriptionNotification({
+        type: reminderType,
+        studentId: sub.studentId,
+        subscriptionId: sub._id,
+        title: `Subscription Reminder: ${reminderType}`,
+        message: `${student?.name || 'Student'} (${sub.plan}): ${reminderType}.`,
+        dedupeKey,
+        fcmToken: student?.fcmToken || '',
+        metadata: { plan: sub.plan, remainingDays: state.remainingDays, expiryDate: sub.expiryDate },
+      });
+      if (notifRes.created) {
+        sub.lastReminderType = reminderType;
+        sub.lastReminderSentAt = now;
+        await sub.save();
+        notificationsCreated += 1;
+      }
+    }
+  }
+
+  return { scannedCount: subs.length, updatedCount, notificationsCreated };
+}
+
+module.exports = {
+  normalizePlan,
+  addDays,
+  computeExpiryDate,
+  computeSubscriptionState,
+  formatSubscriptionResponse,
+  getStudentSubscription,
+  upsertStudentSubscription,
+  renewStudentSubscription,
+  syncAllSubscriptionStatuses,
+  syncStudentSubscriptionFields,
+};

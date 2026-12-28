@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const courseController = require('../controllers/courseController');
+const batchController = require('../controllers/batchController');
 const recordingController = require('../controllers/recordingController');
 const { requireAdmin } = require('../middleware/rbac');
 const upload = require('../middleware/upload');
@@ -31,6 +32,10 @@ router.get('/enrollment-counts', courseController.getEnrollmentCounts);
 router.get('/modules', courseController.getModules);
 
 router.post('/', handleUpload, courseController.createCourse);
+router.get('/:sourceCourseId/batch-template', batchController.getBatchTemplate);
+router.post('/:sourceCourseId/clone', batchController.cloneCourseAsBatch);
+router.patch('/:courseId/publish', batchController.publishCourseBatch);
+router.patch('/:courseId/modules/:moduleId/access', batchController.updateModuleAccess);
 router.get('/:id', courseController.getCourseById);
 router.put('/:id', handleUpload, courseController.updateCourse);
 router.delete('/:id', courseController.deleteCourse);

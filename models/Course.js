@@ -196,6 +196,15 @@ const moduleSchema = new mongoose.Schema({
     required: [true, 'Please provide a module name'],
     trim: true,
   },
+  accessState: {
+    type: String,
+    enum: ['unlocked', 'locked', 'scheduled'],
+    default: 'unlocked',
+  },
+  unlockAt: {
+    type: Date,
+    default: null,
+  },
   lessons: {
     type: [lessonSchema],
     default: [],
@@ -240,6 +249,37 @@ const courseSchema = new mongoose.Schema({
     type: String,
     enum: ['Published', 'Draft', 'Archived'],
     default: 'Published',
+  },
+  isDraft: {
+    type: Boolean,
+    default: false,
+    index: true,
+  },
+  sourceCourseId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Course',
+    default: null,
+    index: true,
+  },
+  clonedFromCourseId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Course',
+    default: null,
+  },
+  batchTag: {
+    type: String,
+    trim: true,
+    default: '',
+  },
+  bulkAccessMode: {
+    type: String,
+    enum: ['all_unlocked', 'unlock_m1_only', 'scheduled_drip'],
+    default: 'all_unlocked',
+  },
+  mediaRefCount: {
+    type: Number,
+    default: 0,
+    min: 0,
   },
   category: {
     type: String,
@@ -304,13 +344,20 @@ courseSchema.path('courseBanner').get(function(v) {
   return v || getPrimaryBanner(this);
 });
 
-// Synchronize banner fields on save
+// Synchronize banner fields and draft/status flags on save
 courseSchema.pre('save', function(next) {
   const primary = getPrimaryBanner(this);
   if (primary) {
     if (!this.thumbnail) this.thumbnail = primary;
     if (!this.bannerUrl) this.bannerUrl = primary;
     if (!this.courseBanner) this.courseBanner = primary;
+  }
+  if (this.isDraft === true) {
+    this.status = 'Draft';
+  } else if (this.status === 'Draft') {
+    this.isDraft = true;
+  } else if (this.status === 'Published') {
+    this.isDraft = false;
   }
   next();
 });

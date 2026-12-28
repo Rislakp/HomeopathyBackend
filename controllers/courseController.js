@@ -9,6 +9,12 @@ const { extractCleanNameAndExt } = require('../middleware/upload');
 const memoryCache = require('../utils/cache');
 const { signS3Reference, stripS3ReferenceUrls, normalizeS3Reference, resolveMediaRecord } = require('../utils/s3MediaSigner');
 const { getS3KeyFromUrl } = require('../services/s3Service');
+const {
+  collectCourseS3Keys,
+  collectModuleS3Keys,
+  collectLessonS3Keys,
+  safeDeleteUnreferencedS3Keys,
+} = require('../utils/courseMediaRefHelper');
 const { calculateCourseTotalDurationMinutes } = require('../utils/courseDurationHelper');
 const VideoConversion = require('../models/VideoConversion');
 const { attachVerifiedMp4Fallback, attachVerifiedM4vRendition } = require('./studentCurriculumController');
@@ -930,9 +936,10 @@ exports.getCourses = async (req, res) => {
     const role = (req.user?.role || '').toLowerCase();
     const canSignS3Media = ['admin', 'superadmin'].includes(role);
 
-    // Non-staff can ONLY see Published courses
+    // Non-staff can ONLY see Published, non-draft courses
     if (!canSignS3Media) {
       filter.status = new RegExp('^published$', 'i');
+      filter.isDraft = { $ne: true };
     } else if (status && status.trim() && status.toLowerCase() !== 'all') {
       filter.status = new RegExp(`^${status.trim()}$`, 'i');
     }
@@ -1375,6 +1382,12 @@ exports.deleteCourse = async (req, res) => {
     }
     memoryCache.del('courses_list_');
 
+    const courseS3Keys = collectCourseS3Keys(deletedCourse);
+    if (courseS3Keys.length > 0) {
+      safeDeleteUnreferencedS3Keys(courseS3Keys, { excludeCourseId: deletedCourse._id })
+        .catch((err) => console.error('Failed safe S3 cleanup on course delete:', err));
+    }
+
     const bannerUrl = deletedCourse.courseBanner || deletedCourse.thumbnail || deletedCourse.bannerUrl;
     if (bannerUrl) {
       deleteCloudinaryByUrl(bannerUrl).catch(err => console.error('Failed to delete course banner on delete:', err));
@@ -1555,9 +1568,16 @@ exports.deleteModule = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Module not found' });
     }
 
+    const moduleS3Keys = collectModuleS3Keys(moduleItem);
+
     // Use pull to remove the module and save the course, ensuring we return the fully updated course object
     course.modules.pull(moduleId);
     await course.save();
+
+    if (moduleS3Keys.length > 0) {
+      safeDeleteUnreferencedS3Keys(moduleS3Keys)
+        .catch((err) => console.error('Failed safe S3 cleanup on module delete:', err));
+    }
 
     const serializedCourse = await serializeCourse(course, req);
 
@@ -2768,6 +2788,8 @@ exports.deleteLesson = async (req, res) => {
       });
     }
 
+    const lessonS3Keys = collectLessonS3Keys(targetLesson);
+
     // 2. Perform the atomic pull from the nested array
     const updatedCourse = await Course.findOneAndUpdate(
       query,
@@ -2777,6 +2799,10 @@ exports.deleteLesson = async (req, res) => {
 
     if (!updatedCourse) {
       return res.status(404).json({ success: false, message: 'Course, module, or lesson not found' });
+    }
+
+    if (lessonS3Keys.length > 0) {
+      await safeDeleteUnreferencedS3Keys(lessonS3Keys);
     }
 
     // 3. Clean up the physical / Cloudinary files gracefully
