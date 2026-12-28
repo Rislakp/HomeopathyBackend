@@ -43,7 +43,9 @@ exports.getStudentSubscription = async (req, res) => {
     if (!canAccessStudent(req.user || req.admin, student)) {
       return res.status(403).json({ success: false, message: 'Access denied.' });
     }
-    const data = await getStudentSubscription(student._id);
+    const data = await getStudentSubscription(student._id, new Date(), {
+      studentDoc: student,
+    });
     return res.status(200).json({ success: true, data });
   } catch (err) {
     return res.status(err.statusCode || 500).json({ success: false, message: err.message });
@@ -395,7 +397,9 @@ exports.getMySubscriptionStatus = async (req, res) => {
     if (!student) {
       return res.status(404).json({ success: false, message: 'Student profile not found.' });
     }
-    const data = await getStudentSubscription(student._id);
+    const data = await getStudentSubscription(student._id, new Date(), {
+      studentDoc: student,
+    });
     return res.status(200).json({ success: true, data });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
@@ -406,9 +410,19 @@ exports.getMySubscriptionStatus = async (req, res) => {
 exports.checkStudentCourseAccess = async (req, res) => {
   try {
     const { courseId } = req.params;
-    const course = mongoose.Types.ObjectId.isValid(courseId)
-      ? await Course.findById(courseId).select('_id title isFree price').lean()
-      : await Course.findOne({ slug: courseId }).select('_id title isFree price').lean();
+    let course = null;
+    if (mongoose.Types.ObjectId.isValid(courseId)) {
+      course = await Course.findById(courseId)
+        .select('_id courseId courseTitle title isFree price')
+        .lean();
+    }
+    if (!course) {
+      course = await Course.findOne({
+        $or: [{ courseId }, { slug: courseId }],
+      })
+        .select('_id courseId courseTitle title isFree price')
+        .lean();
+    }
 
     if (!course) {
       return res.status(404).json({ success: false, message: 'Course not found.' });
@@ -445,7 +459,9 @@ exports.checkStudentCourseAccess = async (req, res) => {
       });
     }
 
-    const sub = await getStudentSubscription(student._id);
+    const sub = await getStudentSubscription(student._id, new Date(), {
+      studentDoc: student,
+    });
     const hasActiveSub = sub.status === 'Active' || sub.status === 'Expiring Soon';
     if (!hasActiveSub) {
       return res.status(403).json({
