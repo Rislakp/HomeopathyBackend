@@ -44,9 +44,18 @@ router.patch('/api/v1/admin/notifications/read-all', requireAdmin, ctrl.markAllN
 router.patch('/api/admin/notifications/:id/read', requireAdmin, ctrl.markNotificationRead);
 router.patch('/api/v1/admin/notifications/:id/read', requireAdmin, ctrl.markNotificationRead);
 
-// ── 3. Student Subscription Status & Course Access (/api/student/*) ──────────
+// ── 3. Student Subscription Status, Notifications & Course Access (/api/student/*) ──
 router.get('/api/student/subscription/status', requireAuth, ctrl.getMySubscriptionStatus);
 router.get('/api/v1/student/subscription/status', requireAuth, ctrl.getMySubscriptionStatus);
+
+router.get('/api/student/notifications', requireAuth, ctrl.getStudentNotifications);
+router.get('/api/v1/student/notifications', requireAuth, ctrl.getStudentNotifications);
+
+router.patch('/api/student/notifications/read-all', requireAuth, ctrl.markAllStudentNotificationsRead);
+router.patch('/api/v1/student/notifications/read-all', requireAuth, ctrl.markAllStudentNotificationsRead);
+
+router.patch('/api/student/notifications/:id/read', requireAuth, ctrl.markStudentNotificationRead);
+router.patch('/api/v1/student/notifications/:id/read', requireAuth, ctrl.markStudentNotificationRead);
 
 router.get('/api/student/courses/:courseId/access', requireAuth, ctrl.checkStudentCourseAccess);
 router.get('/api/v1/student/courses/:courseId/access', requireAuth, ctrl.checkStudentCourseAccess);

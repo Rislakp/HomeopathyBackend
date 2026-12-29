@@ -4,6 +4,7 @@ const Course = require('../models/Course');
 const Subscription = require('../models/Subscription');
 const SubscriptionRenewalHistory = require('../models/SubscriptionRenewalHistory');
 const AdminNotification = require('../models/AdminNotification');
+const StudentNotification = require('../models/StudentNotification');
 const {
   getStudentSubscription,
   upsertStudentSubscription,
@@ -368,6 +369,7 @@ exports.sendManualSubscriptionReminder = async (req, res) => {
       type: reminderType,
       studentId: student._id,
       subscriptionId: sub?._id || null,
+      expiryDate: sub?.expiryDate || null,
       title: `Subscription Reminder: ${reminderType}`,
       message: req.body?.message || `${student.name || 'Student'}: ${reminderType}.`,
       fcmToken: student.fcmToken || '',
@@ -401,6 +403,93 @@ exports.getMySubscriptionStatus = async (req, res) => {
       studentDoc: student,
     });
     return res.status(200).json({ success: true, data });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// 14b. GET /api/student/notifications
+exports.getStudentNotifications = async (req, res) => {
+  try {
+    const studentId = req.user?.studentId || req.user?.id || req.user?.userId;
+    const student = await resolveStudentDoc(studentId);
+    if (!student) {
+      return res.status(404).json({ success: false, message: 'Student profile not found.' });
+    }
+
+    const filter = { studentId: student._id };
+    if (req.query.type) {
+      filter.type = String(req.query.type).trim();
+    }
+    if (String(req.query.unreadOnly || '').toLowerCase() === 'true' || req.query.isRead === 'false') {
+      filter.isRead = false;
+    } else if (req.query.isRead === 'true') {
+      filter.isRead = true;
+    }
+
+    const limit = Math.max(1, Math.min(100, parseInt(req.query.limit, 10) || 50));
+    const [notifications, unreadCount] = await Promise.all([
+      StudentNotification.find(filter)
+        .sort({ createdAt: -1 })
+        .limit(limit)
+        .lean(),
+      StudentNotification.countDocuments({ studentId: student._id, isRead: false }),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      count: notifications.length,
+      unreadCount,
+      data: notifications,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// 14c. PATCH /api/student/notifications/:id/read
+exports.markStudentNotificationRead = async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid notification ID.' });
+    }
+    const studentId = req.user?.studentId || req.user?.id || req.user?.userId;
+    const student = await resolveStudentDoc(studentId);
+    if (!student) {
+      return res.status(404).json({ success: false, message: 'Student profile not found.' });
+    }
+
+    const updated = await StudentNotification.findOneAndUpdate(
+      { _id: req.params.id, studentId: student._id },
+      { $set: { isRead: true, readAt: new Date() } },
+      { new: true }
+    );
+    if (!updated) {
+      return res.status(404).json({ success: false, message: 'Notification not found.' });
+    }
+    return res.status(200).json({ success: true, data: updated });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// 14d. PATCH /api/student/notifications/read-all
+exports.markAllStudentNotificationsRead = async (req, res) => {
+  try {
+    const studentId = req.user?.studentId || req.user?.id || req.user?.userId;
+    const student = await resolveStudentDoc(studentId);
+    if (!student) {
+      return res.status(404).json({ success: false, message: 'Student profile not found.' });
+    }
+
+    const result = await StudentNotification.updateMany(
+      { studentId: student._id, isRead: false },
+      { $set: { isRead: true, readAt: new Date() } }
+    );
+    return res.status(200).json({
+      success: true,
+      modifiedCount: result.modifiedCount ?? result.nModified ?? 0,
+    });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }

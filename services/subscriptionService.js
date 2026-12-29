@@ -332,8 +332,11 @@ async function renewStudentSubscription(
     type: 'Subscription Renewed Successfully',
     studentId,
     subscriptionId: sub._id,
+    expiryDate: newExpiryDate,
     title: 'Subscription Renewed',
     message: `${student?.name || 'Student'} renewed ${plan} plan until ${newExpiryDate.toISOString().slice(0, 10)}.`,
+    studentTitle: 'Subscription Renewed Successfully',
+    studentMessage: `Your ${plan} subscription has been renewed until ${newExpiryDate.toISOString().slice(0, 10)}.`,
     fcmToken: student?.fcmToken || '',
     metadata: { plan, expiryDate: newExpiryDate.toISOString(), transactionRef },
   });
@@ -385,13 +388,18 @@ async function syncAllSubscriptionStatuses({ now = new Date() } = {}) {
         type: reminderType,
         studentId: sub.studentId,
         subscriptionId: sub._id,
+        expiryDate: sub.expiryDate,
         title: `Subscription Reminder: ${reminderType}`,
         message: `${student?.name || 'Student'} (${sub.plan}): ${reminderType}.`,
+        studentTitle: `Subscription ${reminderType}`,
+        studentMessage: reminderType === 'Subscription Expired'
+          ? `Your ${sub.plan} subscription has expired. Renew to continue accessing premium courses.`
+          : `Your ${sub.plan} subscription has ${reminderType.toLowerCase()}.`,
         dedupeKey,
         fcmToken: student?.fcmToken || '',
         metadata: { plan: sub.plan, remainingDays: state.remainingDays, expiryDate: sub.expiryDate },
       });
-      if (notifRes.created) {
+      if (notifRes.created || notifRes.studentCreated) {
         sub.lastReminderType = reminderType;
         sub.lastReminderSentAt = now;
         await sub.save();

@@ -9,6 +9,7 @@ const Course = require('../models/Course');
 const Subscription = require('../models/Subscription');
 const SubscriptionRenewalHistory = require('../models/SubscriptionRenewalHistory');
 const AdminNotification = require('../models/AdminNotification');
+const StudentNotification = require('../models/StudentNotification');
 const Payment = require('../models/Payment');
 const WebhookEvent = require('../models/WebhookEvent');
 
@@ -68,6 +69,8 @@ test('renewStudentSubscription: unexpired starts at currentExpiry+1d, expired st
   const origHistCreate = SubscriptionRenewalHistory.create;
   const origNotifFindOne = AdminNotification.findOne;
   const origNotifCreate = AdminNotification.create;
+  const origStuNotifFindOne = StudentNotification.findOne;
+  const origStuNotifCreate = StudentNotification.create;
 
   t.after(() => {
     Subscription.findOne = origFindOne;
@@ -77,6 +80,8 @@ test('renewStudentSubscription: unexpired starts at currentExpiry+1d, expired st
     SubscriptionRenewalHistory.create = origHistCreate;
     AdminNotification.findOne = origNotifFindOne;
     AdminNotification.create = origNotifCreate;
+    StudentNotification.findOne = origStuNotifFindOne;
+    StudentNotification.create = origStuNotifCreate;
   });
 
   Subscription.findOne = async () => subDoc;
@@ -94,6 +99,8 @@ test('renewStudentSubscription: unexpired starts at currentExpiry+1d, expired st
   };
   AdminNotification.findOne = () => ({ lean: async () => null });
   AdminNotification.create = async (doc) => ({ _id: new mongoose.Types.ObjectId(), ...doc });
+  StudentNotification.findOne = () => ({ lean: async () => null });
+  StudentNotification.create = async (doc) => ({ _id: new mongoose.Types.ObjectId(), ...doc });
 
   // 1. Seed unexpired subscription expiring 2026-12-20
   const currentExpiry = new Date('2026-12-20T00:00:00.000Z');
@@ -180,6 +187,8 @@ test('Payment webhook verifies HMAC signature, enforces atomic idempotency (200 
   const origHistCreate = SubscriptionRenewalHistory.create;
   const origNotifFindOne = AdminNotification.findOne;
   const origNotifCreate = AdminNotification.create;
+  const origStuNotifFindOne = StudentNotification.findOne;
+  const origStuNotifCreate = StudentNotification.create;
 
   t.after(() => {
     delete process.env.PAYMENT_WEBHOOK_SECRET;
@@ -192,6 +201,8 @@ test('Payment webhook verifies HMAC signature, enforces atomic idempotency (200 
     SubscriptionRenewalHistory.create = origHistCreate;
     AdminNotification.findOne = origNotifFindOne;
     AdminNotification.create = origNotifCreate;
+    StudentNotification.findOne = origStuNotifFindOne;
+    StudentNotification.create = origStuNotifCreate;
   });
 
   WebhookEvent.create = async (doc) => {
@@ -215,6 +226,8 @@ test('Payment webhook verifies HMAC signature, enforces atomic idempotency (200 
   SubscriptionRenewalHistory.create = async (doc) => doc;
   AdminNotification.findOne = () => ({ lean: async () => null });
   AdminNotification.create = async (doc) => doc;
+  StudentNotification.findOne = () => ({ lean: async () => null });
+  StudentNotification.create = async (doc) => doc;
 
   const payload = { eventId: 'evt_1001', transactionId: 'pay_tx_999', paymentStatus: 'Paid' };
   const rawBody = Buffer.from(JSON.stringify(payload));

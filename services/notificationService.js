@@ -1,4 +1,5 @@
 const AdminNotification = require('../models/AdminNotification');
+const StudentNotification = require('../models/StudentNotification');
 
 async function sendFcmPushIfConfigured(fcmToken, { title, body, data = {} }) {
   const serverKey = (process.env.FCM_SERVER_KEY || '').trim();
@@ -25,49 +26,84 @@ async function sendFcmPushIfConfigured(fcmToken, { title, body, data = {} }) {
   }
 }
 
+async function createRecordIdempotent(Model, payload, dedupeKey) {
+  if (dedupeKey) {
+    const existing = await Model.findOne({ dedupeKey }).lean();
+    if (existing) {
+      return { created: false, doc: existing };
+    }
+  }
+  try {
+    const doc = await Model.create({
+      ...payload,
+      dedupeKey: dedupeKey || undefined,
+    });
+    return { created: true, doc };
+  } catch (err) {
+    if (err && err.code === 11000 && dedupeKey) {
+      const existing = await Model.findOne({ dedupeKey }).lean();
+      return { created: false, doc: existing };
+    }
+    throw err;
+  }
+}
+
 async function createSubscriptionNotification({
   type,
   studentId,
   subscriptionId = null,
+  expiryDate = null,
   title,
   message,
+  studentTitle = null,
+  studentMessage = null,
   dedupeKey = null,
   fcmToken = '',
   metadata = {},
 }) {
-  if (dedupeKey) {
-    const existing = await AdminNotification.findOne({ dedupeKey }).lean();
-    if (existing) {
-      return { created: false, notification: existing };
-    }
-  }
-
   const fcmStatus = await sendFcmPushIfConfigured(fcmToken, {
-    title,
-    body: message,
+    title: studentTitle || title,
+    body: studentMessage || message,
     data: { type, studentId: String(studentId), ...metadata },
   });
 
-  try {
-    const doc = await AdminNotification.create({
+  const adminRes = await createRecordIdempotent(
+    AdminNotification,
+    {
       type,
       studentId,
       subscriptionId,
       title,
       message,
       isRead: false,
-      dedupeKey: dedupeKey || undefined,
       fcmStatus,
       metadata,
-    });
-    return { created: true, notification: doc };
-  } catch (err) {
-    if (err && err.code === 11000 && dedupeKey) {
-      const existing = await AdminNotification.findOne({ dedupeKey }).lean();
-      return { created: false, notification: existing };
-    }
-    throw err;
-  }
+    },
+    dedupeKey
+  );
+
+  const studentRes = await createRecordIdempotent(
+    StudentNotification,
+    {
+      type,
+      studentId,
+      subscriptionId,
+      expiryDate: expiryDate || null,
+      title: studentTitle || title,
+      message: studentMessage || message,
+      isRead: false,
+      fcmStatus,
+      metadata,
+    },
+    dedupeKey
+  );
+
+  return {
+    created: adminRes.created,
+    notification: adminRes.doc,
+    studentCreated: studentRes.created,
+    studentNotification: studentRes.doc,
+  };
 }
 
 module.exports = {
