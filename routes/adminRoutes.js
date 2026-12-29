@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const {
   getAdminStudents,
+  getPendingStudentQueries,
   getAdminStudentById,
   getAdminStudentResults,
   updateAdminStudent,
@@ -35,6 +36,8 @@ router.get('/activities', getRecentActivities);
 router.get('/history', getAdminHistory);
 
 // ── Student list & details ──────────────────────────────────────────────────
+router.get('/queries/students', getPendingStudentQueries);
+router.get('/student-queries', getPendingStudentQueries);
 router.get('/students', getAdminStudents);
 router.get('/students/:id', getAdminStudentById);
 router.get('/students/:id/results', getAdminStudentResults);
@@ -81,4 +84,4 @@ router.put('/:id', updateAdminStudent);
 router.patch('/:id', updateAdminStudent);
 router.delete('/:id', deleteAdminStudent);
 
-module.exports = router;
+module.exports = router;

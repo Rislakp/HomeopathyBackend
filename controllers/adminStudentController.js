@@ -2693,8 +2693,174 @@ async function getStudentAvatar(req, res) {
   }
 }
 
+async function getPendingStudentQueries(req, res) {
+  try {
+    const { parsePaginationParams } = require('../utils/pagination');
+    let page = 1;
+    let limit = 20;
+    let skip = 0;
+    try {
+      const parsed = parsePaginationParams(req.query || {}, { defaultLimit: 20, maxLimit: 100 });
+      page = parsed.page;
+      limit = parsed.limit;
+      skip = parsed.skip;
+    } catch (pagErr) {
+      return res.status(pagErr.statusCode || 400).json({
+        success: false,
+        message: pagErr.message,
+      });
+    }
+
+    const pendingFilter = {
+      $or: [
+        { accountStatus: 'Pending' },
+        {
+          accountStatus: { $nin: ['Approved', 'Rejected', 'Suspended'] },
+          $or: [{ status: 'Pending' }, { isApproved: false }],
+        },
+      ],
+    };
+
+    const rawSearch = typeof req.query?.search === 'string' ? req.query.search.trim() : '';
+    let finalFilter = pendingFilter;
+
+    if (rawSearch) {
+      const escaped = rawSearch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+
+      const matchedCourses = await Course.find({
+        $or: [{ courseTitle: regex }, { title: regex }, { courseId: regex }],
+      })
+        .select('_id courseId courseTitle title')
+        .lean();
+
+      const matchedCourseObjectIds = matchedCourses.map((c) => c._id).filter(Boolean);
+      const matchedCourseStrIds = matchedCourses
+        .flatMap((c) => [c._id ? String(c._id) : null, c.courseId || null, c.courseTitle || null, c.title || null])
+        .filter(Boolean);
+
+      const searchOr = [
+        { name: regex },
+        { email: regex },
+        { phone: regex },
+        { contactNumber: regex },
+        { collegeName: regex },
+        { course: regex },
+        { preferredCourse: regex },
+        { courseId: regex },
+        { courseIds: regex },
+      ];
+      if (matchedCourseObjectIds.length > 0) {
+        searchOr.push({ courseRef: { $in: matchedCourseObjectIds } });
+      }
+      if (matchedCourseStrIds.length > 0) {
+        searchOr.push({ courseId: { $in: matchedCourseStrIds } });
+        searchOr.push({ courseIds: { $in: matchedCourseStrIds } });
+      }
+
+      finalFilter = { $and: [pendingFilter, { $or: searchOr }] };
+    }
+
+    const [pendingCount, filteredTotal, rows] = await Promise.all([
+      Student.countDocuments(pendingFilter),
+      Student.countDocuments(finalFilter),
+      Student.find(finalFilter)
+        .select('_id name email phone contactNumber collegeName course preferredCourse courseRef courseId courseIds subscription subscriptionPlanId subscriptionStatus status accountStatus isApproved joinedDate createdAt')
+        .sort({ createdAt: -1, joinedDate: -1, _id: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+    ]);
+
+    const studentIds = rows.map((s) => s._id).filter(Boolean);
+    const [allCourses, activeSubs] = await Promise.all([
+      Course.find({}).select('_id courseId courseTitle title').lean(),
+      studentIds.length > 0
+        ? Subscription.find({ studentId: { $in: studentIds }, plan: { $ne: 'None' } })
+            .select('studentId plan status expiryDate')
+            .lean()
+        : Promise.resolve([]),
+    ]);
+
+    const courseByAnyId = new Map();
+    for (const c of allCourses || []) {
+      const cName = String(c.courseTitle || c.title || '').trim();
+      if (!cName) continue;
+      if (c._id) courseByAnyId.set(String(c._id), { id: String(c._id), name: cName });
+      if (c.courseId) courseByAnyId.set(String(c.courseId).trim(), { id: String(c._id || c.courseId), name: cName });
+      courseByAnyId.set(cName.toLowerCase(), { id: String(c._id || cName), name: cName });
+    }
+
+    const subByStudentId = new Map();
+    for (const sub of activeSubs || []) {
+      if (sub?.studentId) subByStudentId.set(String(sub.studentId), sub);
+    }
+
+    const items = rows.map((s) => {
+      const resolvedCourses = [];
+      const seenCourseKeys = new Set();
+      const pushCourse = (rawVal) => {
+        if (!rawVal) return;
+        const rawStr = String(rawVal).trim();
+        if (!rawStr || rawStr.toLowerCase() === 'none' || rawStr.toLowerCase() === 'general') return;
+        const matched = courseByAnyId.get(rawStr) || courseByAnyId.get(rawStr.toLowerCase());
+        const entry = matched || { id: rawStr, name: rawStr };
+        const dedupeKey = entry.name.toLowerCase();
+        if (!seenCourseKeys.has(dedupeKey)) {
+          seenCourseKeys.add(dedupeKey);
+          resolvedCourses.push(entry);
+        }
+      };
+
+      if (s.courseRef) pushCourse(s.courseRef);
+      if (s.courseId) pushCourse(s.courseId);
+      if (Array.isArray(s.courseIds)) s.courseIds.forEach(pushCourse);
+      if (s.course) pushCourse(s.course);
+      if (s.preferredCourse) pushCourse(s.preferredCourse);
+
+      const subDoc = subByStudentId.get(String(s._id));
+      const legacySub = String(s.subscription || '').trim();
+      const planName = subDoc?.plan && subDoc.plan !== 'None'
+        ? subDoc.plan
+        : (legacySub && !['none', 'free', ''].includes(legacySub.toLowerCase()) ? legacySub : 'No Plan');
+
+      return {
+        id: String(s._id),
+        name: s.name || '',
+        email: s.email || '',
+        phone: s.phone || s.contactNumber || '',
+        collegeName: s.collegeName || '',
+        courses: resolvedCourses,
+        courseNames: resolvedCourses.map((c) => c.name),
+        planName,
+        status: s.accountStatus || s.status || 'Pending',
+        joinedAt: s.createdAt || s.joinedDate || null,
+      };
+    });
+
+    const totalPages = Math.max(1, Math.ceil(filteredTotal / limit));
+
+    return res.status(200).json({
+      success: true,
+      pendingCount,
+      filteredTotal,
+      page,
+      limit,
+      totalPages,
+      items,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch pending student queries.',
+      error: error.message,
+    });
+  }
+}
+
 module.exports = {
   getAdminStudents,
+  getPendingStudentQueries,
   getAdminStudentById,
   getStudentById: getAdminStudentById,
   getAdminStudentResults,
