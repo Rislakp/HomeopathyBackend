@@ -308,6 +308,15 @@ function resolveExpiryNotificationType(rawTypeOrBucket) {
   return undefined; // explicitly invalid / non-expiry type
 }
 
+function computeDaysExpired(expiresAt, now = new Date()) {
+  if (!expiresAt) return null;
+  const parsed = new Date(expiresAt);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const diffMs = now.getTime() - parsed.getTime();
+  if (diffMs < 0) return null;
+  return Math.floor(diffMs / (24 * 60 * 60 * 1000));
+}
+
 function hydrateAdminNotification(doc, courseTitleMap = new Map()) {
   const plain = typeof doc?.toObject === 'function' ? doc.toObject() : { ...doc };
   const rawStudent = plain.studentId;
@@ -350,6 +359,10 @@ function hydrateAdminNotification(doc, courseTitleMap = new Map()) {
     (meta.planName && String(meta.planName).trim()) ||
     '';
   const expiresAt = subObj?.expiryDate || meta.expiryDate || meta.expiresAt || null;
+  const daysExpired =
+    plain.type === 'Subscription Expired' || (expiresAt && new Date(expiresAt).getTime() <= Date.now())
+      ? computeDaysExpired(expiresAt)
+      : null;
   const reminderBucket = TYPE_TO_BUCKET[plain.type] || null;
 
   return {
@@ -360,6 +373,8 @@ function hydrateAdminNotification(doc, courseTitleMap = new Map()) {
     courseName,
     planName,
     expiresAt,
+    expiredAt: expiresAt,
+    daysExpired,
     reminderBucket,
     isRead: Boolean(plain.isRead),
     createdAt: plain.createdAt || null,
@@ -452,6 +467,79 @@ exports.getAdminNotifications = async (req, res) => {
 
     const data = rawNotifications.map((doc) => hydrateAdminNotification(doc, courseTitleMap));
 
+    const includeExpiredRoster =
+      resolvedType === null ||
+      resolvedType === 'Subscription Expired' ||
+      String(req.query.includeExpiredRoster || '').toLowerCase() === 'true';
+
+    let expiredStudents = [];
+    if (includeExpiredRoster && typeof Subscription.find === 'function') {
+      try {
+        const now = new Date();
+        let subQuery = Subscription.find({
+          $or: [
+            { status: 'Expired' },
+            { expiryDate: { $lt: now }, plan: { $ne: 'None' } },
+          ],
+        });
+        if (subQuery && typeof subQuery.populate === 'function') {
+          subQuery = subQuery.populate('studentId', 'name email course preferredCourse courseRef');
+        }
+        if (subQuery && typeof subQuery.sort === 'function') {
+          subQuery = subQuery.sort({ expiryDate: -1 });
+        }
+        if (subQuery && typeof subQuery.limit === 'function') {
+          subQuery = subQuery.limit(50);
+        }
+        const expiredSubs = subQuery && typeof subQuery.lean === 'function'
+          ? await subQuery.lean()
+          : await subQuery;
+
+        if (Array.isArray(expiredSubs) && expiredSubs.length > 0) {
+          const extraCourseIds = new Set();
+          for (const sub of expiredSubs) {
+            const cRef = sub?.studentId?.courseRef;
+            if (cRef && mongoose.Types.ObjectId.isValid(String(cRef)) && !courseTitleMap.has(String(cRef))) {
+              extraCourseIds.add(String(cRef));
+            }
+          }
+          if (extraCourseIds.size > 0 && typeof Course.find === 'function') {
+            const extraCourses = await Course.find({ _id: { $in: Array.from(extraCourseIds) } })
+              .select('title name')
+              .lean();
+            for (const c of extraCourses || []) {
+              courseTitleMap.set(String(c._id), (c.title || c.name || '').trim());
+            }
+          }
+
+          expiredStudents = expiredSubs
+            .filter((sub) => sub && sub.studentId)
+            .map((sub) => {
+              const st = typeof sub.studentId === 'object' ? sub.studentId : null;
+              const sid = st?._id ? String(st._id) : String(sub.studentId || '');
+              const cRefId = st?.courseRef ? String(st.courseRef) : '';
+              const cName =
+                (cRefId && courseTitleMap.get(cRefId)) ||
+                (st?.course && String(st.course).trim()) ||
+                (st?.preferredCourse && String(st.preferredCourse).trim()) ||
+                '';
+              const expAt = sub.expiryDate || null;
+              return {
+                studentId: sid,
+                studentName: (st?.name && String(st.name).trim()) || 'Unknown Student',
+                studentEmail: (st?.email && String(st.email).trim()) || '',
+                courseName: cName,
+                planName: (sub.plan && String(sub.plan).trim()) || '',
+                expiresAt: expAt,
+                expiredAt: expAt,
+                daysExpired: computeDaysExpired(expAt, now),
+                status: 'Expired',
+              };
+            });
+        }
+      } catch (_) {}
+    }
+
     return res.status(200).json({
       success: true,
       count: data.length,
@@ -459,6 +547,8 @@ exports.getAdminNotifications = async (req, res) => {
       page,
       limit,
       unreadCount,
+      expiredCount: expiredStudents.length,
+      expiredStudents,
       data,
     });
   } catch (err) {

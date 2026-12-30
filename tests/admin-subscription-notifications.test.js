@@ -74,12 +74,33 @@ test('getAdminNotifications excludes Subscription Renewed Successfully, hydrates
   const origFind = AdminNotification.find;
   const origCount = AdminNotification.countDocuments;
   const origCourseFind = Course.find;
+  const origSubFind = Subscription.find;
 
   t.after(() => {
     AdminNotification.find = origFind;
     AdminNotification.countDocuments = origCount;
     Course.find = origCourseFind;
+    Subscription.find = origSubFind;
   });
+
+  Subscription.find = () => {
+    const expiredSubs = [
+      {
+        _id: new mongoose.Types.ObjectId(),
+        studentId: { _id: s2, name: 'Meera Khan', email: 'meera@example.com', preferredCourse: 'AIAPGET Batch' },
+        plan: 'Yearly',
+        expiryDate: new Date(Date.now() - 5 * 24 * 60 * 60 * 1000),
+        status: 'Expired',
+      },
+    ];
+    const subChain = {
+      populate() { return subChain; },
+      sort() { return subChain; },
+      limit() { return subChain; },
+      async lean() { return expiredSubs; },
+    };
+    return subChain;
+  };
 
   AdminNotification.find = (filter) => {
     let matched = docs.filter((d) => matchesMongoFilter(d, filter));
@@ -130,6 +151,13 @@ test('getAdminNotifications excludes Subscription Renewed Successfully, hydrates
   assert.equal(resBucket.body.unreadCount, 0);
   assert.equal(resBucket.body.data[0].studentName, 'Meera Khan');
   assert.equal(resBucket.body.data[0].reminderBucket, 'expired');
+  assert.equal(typeof resBucket.body.data[0].daysExpired, 'number');
+  assert.ok(resBucket.body.data[0].daysExpired >= 0);
+  assert.equal(resBucket.body.expiredCount, 1);
+  assert.equal(resBucket.body.expiredStudents[0].studentName, 'Meera Khan');
+  assert.equal(resBucket.body.expiredStudents[0].studentEmail, 'meera@example.com');
+  assert.equal(resBucket.body.expiredStudents[0].planName, 'Yearly');
+  assert.equal(resBucket.body.expiredStudents[0].daysExpired, 5);
 
   // 3. Explicit excluded type returns empty list
   const reqExcluded = { query: { type: 'Subscription Renewed Successfully' } };
