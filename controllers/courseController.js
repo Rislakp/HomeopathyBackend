@@ -913,6 +913,32 @@ const normalizeStatus = (statusStr) => {
   return statusStr.trim();
 };
 
+const normalizeBoolean = (value) => {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  const normalized = String(value ?? '').trim().toLowerCase();
+  return ['true', '1', 'yes', 'on', 'published'].includes(normalized);
+};
+
+const normalizeCoursePublicationUpdate = (updateData) => {
+  if (updateData.isPublished !== undefined) {
+    if (updateData.status === undefined) {
+      updateData.status = normalizeBoolean(updateData.isPublished) ? 'Published' : 'Draft';
+    }
+    delete updateData.isPublished;
+  }
+
+  if (updateData.status !== undefined) {
+    updateData.status = normalizeStatus(updateData.status) || updateData.status;
+    if (updateData.status === 'Published' || updateData.status === 'Archived') updateData.isDraft = false;
+    else if (updateData.status === 'Draft') updateData.isDraft = true;
+  } else if (updateData.isDraft !== undefined) {
+    updateData.isDraft = normalizeBoolean(updateData.isDraft);
+    updateData.status = updateData.isDraft ? 'Draft' : 'Published';
+  }
+  return updateData;
+};
+
 exports.getCourses = async (req, res) => {
   try {
     const { parsePaginationParams, buildPaginationResponse } = require('../utils/pagination');
@@ -1151,6 +1177,7 @@ exports.createCourse = async (req, res) => {
       thumbnailMedia,
       category,
       modules,
+      isPublished,
     } = req.body;
 
     const actualShortDescription = shortDescription || description || courseDescription || '';
@@ -1203,7 +1230,7 @@ exports.createCourse = async (req, res) => {
       price: typeof price === 'number' ? price : Number(price) || 0,
       shortDescription: actualShortDescription || '',
       duration: duration || '',
-      status: normalizeStatus(status) || 'Published',
+      status: normalizeStatus(status) || (isPublished === undefined ? 'Published' : (normalizeBoolean(isPublished) ? 'Published' : 'Draft')),
       thumbnail: actualThumbnail,
       bannerUrl: actualThumbnail,
       courseBanner: actualThumbnail,
@@ -1253,9 +1280,7 @@ exports.updateCourse = async (req, res) => {
     const query = getQueryById(id);
     const updateData = { ...req.body };
 
-    if (updateData.status !== undefined) {
-      updateData.status = normalizeStatus(updateData.status) || updateData.status;
-    }
+    normalizeCoursePublicationUpdate(updateData);
 
     const s3ThumbnailMedia = findS3ThumbnailMedia(
       updateData.thumbnailMedia,

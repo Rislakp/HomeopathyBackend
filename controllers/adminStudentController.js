@@ -1652,7 +1652,10 @@ async function updateAdminStudent(req, res) {
       (req.body.course !== undefined && req.body.course !== null)
     ) {
       const courseAssignment = await resolveCourseAssignment(req.body.courseId, req.body.course);
-      if (courseAssignment.courseId) updateFields.courseId = courseAssignment.courseId;
+      if (courseAssignment.courseId) {
+        updateFields.courseId = courseAssignment.courseId;
+        updateFields.courseIds = [courseAssignment.courseId];
+      }
       if (courseAssignment.courseRef) updateFields.courseRef = courseAssignment.courseRef;
       updateFields.course = courseAssignment.course;
     }
@@ -1748,6 +1751,11 @@ async function updateAdminStudent(req, res) {
         // authentication/course-access code, so keep this existing duplicate
         // enrollment representation in sync with Student.courseIds.
         userUpdateFields.courseIds = updateFields.courseIds;
+      }
+      for (const field of ['courseId', 'courseRef', 'course']) {
+        if (Object.prototype.hasOwnProperty.call(updateFields, field)) {
+          userUpdateFields[field] = updateFields[field];
+        }
       }
       if (updateFields.profileImage !== undefined) {
         userUpdateFields.profileImage = updateFields.profileImage;
