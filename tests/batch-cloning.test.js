@@ -5,14 +5,17 @@ const mongoose = require('mongoose');
 const Course = require('../models/Course');
 const Counter = require('../models/Counter');
 const Student = require('../models/Student');
+const User = require('../models/User');
 const LessonProgress = require('../models/LessonProgress');
 const ContentItemProgress = require('../models/ContentItemProgress');
 const CourseProgress = require('../models/CourseProgress');
 const s3Service = require('../services/s3Service');
 const batchController = require('../controllers/batchController');
 const courseController = require('../controllers/courseController');
+const adminStudentController = require('../controllers/adminStudentController');
 const studentCurriculumController = require('../controllers/studentCurriculumController');
 const { safeDeleteUnreferencedS3Keys } = require('../utils/courseMediaRefHelper');
+const { safeDeleteUnreferencedCloudinaryUrls } = require('../utils/courseMediaRefHelper');
 
 function makeRes() {
   const res = { statusCode: 200, body: null };
@@ -161,6 +164,8 @@ test('batch-template, clone (zero S3 copy, saveAsDraft, unlock_m1_only, schedule
   assert.equal(cloneRes.statusCode, 201);
   assert.equal(cloneRes.body.data.isDraft, true);
   assert.equal(cloneRes.body.data.status, 'Draft');
+  assert.equal(cloneRes.body.data.batchStartDate, null);
+  assert.equal(cloneRes.body.data.batchEndDate, null);
   assert.equal(cloneRes.body.data.mediaRefCount, 3);
   assert.equal(s3DeleteCalls, 0);
 
@@ -169,6 +174,37 @@ test('batch-template, clone (zero S3 copy, saveAsDraft, unlock_m1_only, schedule
   assert.equal(cloned.modules[1].accessState, 'locked');
   assert.equal(cloned.modules[0].lessons[0].videoS3Key, 'videos/shared-organon-1.mp4');
   assert.equal(cloned.modules[0].lessons[0].pdfNotes[0].s3Key, 'pdfs/shared-notes-1.pdf');
+
+  // Dates are accepted and persisted on a fresh draft course by default.
+  const datedCloneRes = makeRes();
+  await batchController.cloneCourseAsBatch(
+    {
+      params: { sourceCourseId: String(sourceId) },
+      body: {
+        courseTitle: 'AIAPGET — Batch 3',
+        batchTag: 'Batch 3',
+        batchStartDate: '2027-01-01',
+        batchEndDate: '2027-06-30',
+      },
+    },
+    datedCloneRes
+  );
+  assert.equal(datedCloneRes.statusCode, 201);
+  assert.equal(datedCloneRes.body.data.status, 'Draft');
+  const datedClone = savedCourses.get(datedCloneRes.body.data.courseId);
+  assert.equal(datedClone.batchTag, 'Batch 3');
+  assert.equal(datedClone.batchStartDate.toISOString(), '2027-01-01T00:00:00.000Z');
+  assert.equal(datedClone.batchEndDate.toISOString(), '2027-06-30T00:00:00.000Z');
+
+  const badDatesRes = makeRes();
+  await batchController.cloneCourseAsBatch(
+    {
+      params: { sourceCourseId: String(sourceId) },
+      body: { courseTitle: 'Bad dates', batchTag: 'Batch X', batchStartDate: '2027-07-01', batchEndDate: '2027-06-01' },
+    },
+    badDatesRes
+  );
+  assert.equal(badDatesRes.statusCode, 400);
 
   // 4. Publish draft batch
   const pubRes = makeRes();
@@ -193,6 +229,205 @@ test('batch-template, clone (zero S3 copy, saveAsDraft, unlock_m1_only, schedule
   assert.equal(modRes.statusCode, 200);
   assert.equal(modRes.body.data.accessState, 'scheduled');
   assert.equal(modRes.body.data.unlockAt, '2027-01-15T09:00:00.000+05:30');
+});
+
+test('shared course media references prevent S3 and Cloudinary deletion', async (t) => {
+  const originalFind = Course.find;
+  const originalDeleteFile = s3Service.deleteFile;
+  let s3Deletes = 0;
+  Course.find = () => ({
+    select: () => ({
+      lean: async () => [{
+        thumbnail: '',
+        bannerUrl: '',
+        courseBanner: '',
+        thumbnailMedia: null,
+        modules: [{ lessons: [{
+          videoUrl: 'https://res.cloudinary.com/demo/video/upload/v123/videos/shared.mp4',
+          videoS3Key: 'videos/shared.mp4',
+          s3Key: 'videos/shared.mp4',
+        }] }],
+      }],
+    }),
+  });
+  s3Service.deleteFile = async () => { s3Deletes += 1; };
+  t.after(() => {
+    Course.find = originalFind;
+    s3Service.deleteFile = originalDeleteFile;
+  });
+
+  const s3Result = await safeDeleteUnreferencedS3Keys(['videos/shared.mp4']);
+  const cloudinaryResult = await safeDeleteUnreferencedCloudinaryUrls([
+    'https://res.cloudinary.com/demo/video/upload/v999/videos/shared.mp4',
+  ]);
+  assert.equal(s3Result.skipped.length, 1);
+  assert.equal(cloudinaryResult.skipped.length, 1);
+  assert.equal(s3Deletes, 0);
+});
+
+test('clone -> publish -> assign one or multiple students -> student course list', async (t) => {
+  const sourceId = new mongoose.Types.ObjectId();
+  const source = new Course({
+    _id: sourceId,
+    courseId: 'CRS-000699',
+    courseTitle: 'Foundation',
+    instructor: 'Dr. Test',
+    price: 1000,
+    status: 'Published',
+    isDraft: false,
+    modules: [],
+  });
+  const savedCourses = new Map([[String(sourceId), source]]);
+  const students = new Map();
+  const users = new Map();
+  let nextCourseNumber = 700;
+
+  const originals = {
+    findById: Course.findById,
+    findOne: Course.findOne,
+    find: Course.find,
+    findOneAndUpdate: Course.findOneAndUpdate,
+    save: Course.prototype.save,
+    counter: Counter.findByIdAndUpdate,
+    studentFindById: Student.findById,
+    studentFindByIdAndUpdate: Student.findByIdAndUpdate,
+    userFindByIdAndUpdate: User.findByIdAndUpdate,
+    contentFind: ContentItemProgress.find,
+    courseProgressFindOne: CourseProgress.findOne,
+  };
+  t.after(() => {
+    Course.findById = originals.findById;
+    Course.findOne = originals.findOne;
+    Course.find = originals.find;
+    Course.findOneAndUpdate = originals.findOneAndUpdate;
+    Course.prototype.save = originals.save;
+    Counter.findByIdAndUpdate = originals.counter;
+    Student.findById = originals.studentFindById;
+    Student.findByIdAndUpdate = originals.studentFindByIdAndUpdate;
+    User.findByIdAndUpdate = originals.userFindByIdAndUpdate;
+    ContentItemProgress.find = originals.contentFind;
+    CourseProgress.findOne = originals.courseProgressFindOne;
+  });
+
+  Counter.findByIdAndUpdate = async () => ({ _id: 'courseId', seq: nextCourseNumber++ });
+  Course.prototype.save = async function () {
+    if (!this._id) this._id = new mongoose.Types.ObjectId();
+    if (!this.courseId) this.courseId = `CRS-${String(nextCourseNumber++).padStart(6, '0')}`;
+    savedCourses.set(String(this._id), this);
+    return this;
+  };
+  Course.findById = async (id) => savedCourses.get(String(id)) || null;
+  Course.findOne = (filter) => {
+    if (filter?.$or) {
+      const values = filter.$or.flatMap((condition) => [condition.courseId, condition.courseTitle, condition._id]).flat();
+      const match = [...savedCourses.values()].find((course) =>
+        values.some((value) => String(value?._id || value) === String(course._id) || String(value) === String(course.courseId) || String(value) === course.courseTitle)
+      );
+      return { select: () => ({ lean: async () => match || null }) };
+    }
+    const id = filter?._id ? String(filter._id) : '';
+    return Promise.resolve([...savedCourses.values()].find((course) => String(course._id) === id) || null);
+  };
+  Course.find = (filter) => {
+    if (filter?.$or) {
+      const requested = filter.$or.flatMap((condition) => [condition.courseId?.$in, condition.courseTitle?.$in, condition._id?.$in]).flat().filter(Boolean).map(String);
+      const matches = [...savedCourses.values()].filter((course) => requested.includes(String(course._id)) || requested.includes(String(course.courseId)) || requested.includes(String(course.courseTitle)));
+      return { select: () => ({ lean: async () => matches }) };
+    }
+    if (filter?.$and) {
+      const requested = filter.$and[0]?.$or?.flatMap((condition) => [condition.courseId?.$in, condition._id?.$in, condition.courseTitle]).flat().filter(Boolean).map(String) || [];
+      const matches = [...savedCourses.values()].filter((course) =>
+        requested.includes(String(course._id)) || requested.includes(String(course.courseId)) || requested.includes(String(course.courseTitle))
+      ).filter((course) => /^published$/i.test(course.status) && course.isDraft !== true);
+      return Promise.resolve(matches);
+    }
+    return Promise.resolve([]);
+  };
+  Course.findOneAndUpdate = async (filter, update) => {
+    const course = savedCourses.get(String(filter._id));
+    if (!course) return null;
+    course.set(update);
+    return course;
+  };
+  Student.findById = async (id) => students.get(String(id)) || null;
+  Student.findByIdAndUpdate = async (id, update) => {
+    const student = students.get(String(id));
+    if (student) student.set(update.$set);
+    return student || null;
+  };
+  User.findByIdAndUpdate = async (id, update) => {
+    const user = users.get(String(id));
+    if (user) user.set(update.$set);
+    return user || null;
+  };
+  ContentItemProgress.find = () => ({ lean: async () => [] });
+  CourseProgress.findOne = () => ({ lean: async () => null });
+
+  const cloneRes = makeRes();
+  await batchController.cloneCourseAsBatch(
+    { params: { sourceCourseId: String(sourceId) }, body: { courseTitle: 'Foundation Batch Copy', batchTag: 'Batch 2' } },
+    cloneRes
+  );
+  assert.equal(cloneRes.statusCode, 201);
+  const clone = savedCourses.get(cloneRes.body.data.courseId);
+  assert.equal(clone.status, 'Draft');
+  assert.equal(clone.isDraft, true);
+
+  // The admin editor's publication flag is accepted and synchronized with the persisted fields.
+  const publishRes = makeRes();
+  await courseController.updateCourse(
+    { params: { id: String(clone._id) }, body: { status: 'Published', isDraft: true }, user: { role: 'admin' } },
+    publishRes
+  );
+  assert.equal(publishRes.statusCode, 200);
+  assert.equal(clone.status, 'Published');
+  assert.equal(clone.isDraft, false);
+  assert.equal(clone.isPublished, undefined);
+
+  const publishAliasRes = makeRes();
+  await courseController.updateCourse(
+    { params: { id: String(clone._id) }, body: { isPublished: true, isDraft: true }, user: { role: 'admin' } },
+    publishAliasRes
+  );
+  assert.equal(publishAliasRes.statusCode, 200);
+  assert.equal(clone.status, 'Published');
+  assert.equal(clone.isDraft, false);
+
+  const makeStudent = () => {
+    const student = new Student({ _id: new mongoose.Types.ObjectId(), userId: new mongoose.Types.ObjectId(), email: 'student@example.test' });
+    students.set(String(student._id), student);
+    users.set(String(student.userId), new User({ _id: student.userId, email: student.email, role: 'student' }));
+    return student;
+  };
+  const singleAssignedStudent = makeStudent();
+  const multipleAssignedStudent = makeStudent();
+  for (const [student, requestBody] of [
+    [singleAssignedStudent, { courseId: clone.courseId }],
+    [multipleAssignedStudent, { courseIds: [clone.courseId] }],
+  ]) {
+    const assignmentRes = makeRes();
+    await adminStudentController.updateAdminStudent(
+      { params: { id: String(student._id) }, body: requestBody, user: { role: 'admin' } },
+      assignmentRes
+    );
+    assert.equal(assignmentRes.statusCode, 200);
+    const user = users.get(String(student.userId));
+    assert.equal(String(user.courseRef), String(clone._id));
+    assert.equal(user.courseId, clone.courseId);
+    assert.deepEqual(user.courseIds, [clone.courseId]);
+  }
+  assert.equal(clone.enrolledStudents.length, 0);
+
+  for (const student of [singleAssignedStudent, multipleAssignedStudent]) {
+    const listRes = makeRes();
+    await studentCurriculumController.getMyCourses(
+      { user: { id: String(student.userId), studentId: String(student._id), role: 'student', email: student.email } },
+      listRes
+    );
+    assert.equal(listRes.statusCode, 200);
+    assert.equal(listRes.body.count, 1);
+    assert.equal(listRes.body.data[0].courseId, clone.courseId);
+  }
 });
 
 test('IST drip evaluation unlocks scheduled modules at/after unlockAt and blocks before unlockAt', () => {

@@ -4,7 +4,7 @@ const Student = require('../models/Student');
 const mongoose = require('mongoose');
 const fs = require('fs');
 const path = require('path');
-const { deleteCloudinaryByUrl, getPublicIdFromUrl, parseCloudinaryUrl, uploadBufferToCloudinary, isCloudinaryConfigured, optimizeCloudinaryUrl } = require('../config/cloudinary');
+const { getPublicIdFromUrl, parseCloudinaryUrl, uploadBufferToCloudinary, isCloudinaryConfigured, optimizeCloudinaryUrl } = require('../config/cloudinary');
 const { extractCleanNameAndExt } = require('../middleware/upload');
 const memoryCache = require('../utils/cache');
 const { signS3Reference, stripS3ReferenceUrls, normalizeS3Reference, resolveMediaRecord } = require('../utils/s3MediaSigner');
@@ -14,6 +14,7 @@ const {
   collectModuleS3Keys,
   collectLessonS3Keys,
   safeDeleteUnreferencedS3Keys,
+  safeDeleteUnreferencedCloudinaryUrls,
 } = require('../utils/courseMediaRefHelper');
 const { calculateCourseTotalDurationMinutes } = require('../utils/courseDurationHelper');
 const VideoConversion = require('../models/VideoConversion');
@@ -912,6 +913,32 @@ const normalizeStatus = (statusStr) => {
   return statusStr.trim();
 };
 
+const normalizeBoolean = (value) => {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  const normalized = String(value ?? '').trim().toLowerCase();
+  return ['true', '1', 'yes', 'on', 'published'].includes(normalized);
+};
+
+const normalizeCoursePublicationUpdate = (updateData) => {
+  if (updateData.isPublished !== undefined) {
+    if (updateData.status === undefined) {
+      updateData.status = normalizeBoolean(updateData.isPublished) ? 'Published' : 'Draft';
+    }
+    delete updateData.isPublished;
+  }
+
+  if (updateData.status !== undefined) {
+    updateData.status = normalizeStatus(updateData.status) || updateData.status;
+    if (updateData.status === 'Published' || updateData.status === 'Archived') updateData.isDraft = false;
+    else if (updateData.status === 'Draft') updateData.isDraft = true;
+  } else if (updateData.isDraft !== undefined) {
+    updateData.isDraft = normalizeBoolean(updateData.isDraft);
+    updateData.status = updateData.isDraft ? 'Draft' : 'Published';
+  }
+  return updateData;
+};
+
 exports.getCourses = async (req, res) => {
   try {
     const { parsePaginationParams, buildPaginationResponse } = require('../utils/pagination');
@@ -1150,6 +1177,7 @@ exports.createCourse = async (req, res) => {
       thumbnailMedia,
       category,
       modules,
+      isPublished,
     } = req.body;
 
     const actualShortDescription = shortDescription || description || courseDescription || '';
@@ -1202,7 +1230,7 @@ exports.createCourse = async (req, res) => {
       price: typeof price === 'number' ? price : Number(price) || 0,
       shortDescription: actualShortDescription || '',
       duration: duration || '',
-      status: normalizeStatus(status) || 'Published',
+      status: normalizeStatus(status) || (isPublished === undefined ? 'Published' : (normalizeBoolean(isPublished) ? 'Published' : 'Draft')),
       thumbnail: actualThumbnail,
       bannerUrl: actualThumbnail,
       courseBanner: actualThumbnail,
@@ -1235,7 +1263,7 @@ exports.createCourse = async (req, res) => {
     });
   } catch (error) {
     if (uploadedBannerUrl) {
-      deleteCloudinaryByUrl(uploadedBannerUrl).catch(err => console.error('Failed to cleanup banner on create failure:', err));
+      safeDeleteUnreferencedCloudinaryUrls([uploadedBannerUrl]).catch(err => console.error('Failed safe cleanup for uploaded banner:', err));
     }
     console.error('Create Course Error:', error);
     return res.status(500).json({
@@ -1252,9 +1280,7 @@ exports.updateCourse = async (req, res) => {
     const query = getQueryById(id);
     const updateData = { ...req.body };
 
-    if (updateData.status !== undefined) {
-      updateData.status = normalizeStatus(updateData.status) || updateData.status;
-    }
+    normalizeCoursePublicationUpdate(updateData);
 
     const s3ThumbnailMedia = findS3ThumbnailMedia(
       updateData.thumbnailMedia,
@@ -1328,16 +1354,11 @@ exports.updateCourse = async (req, res) => {
     }
     const oldBanner = oldCourse.courseBanner || oldCourse.thumbnail || oldCourse.bannerUrl;
 
-    if (hasS3Thumbnail && oldBanner && oldBanner.includes('cloudinary.com')) {
-      deleteCloudinaryByUrl(oldBanner).catch(err => console.error('Failed to delete old course banner:', err));
-    }
-
+    const shouldDeleteOldBanner = Boolean(oldBanner && oldBanner.includes('cloudinary.com') && (hasS3Thumbnail || (effectiveBanner && effectiveBanner !== oldBanner)));
     if (effectiveBanner && oldBanner && effectiveBanner !== oldBanner) {
       updateData.thumbnail = effectiveBanner;
       updateData.bannerUrl = effectiveBanner;
       updateData.courseBanner = effectiveBanner;
-      // Delete old banner asynchronously to prevent blocking
-      deleteCloudinaryByUrl(oldBanner).catch(err => console.error('Failed to delete old course banner:', err));
     } else if (effectiveBanner) {
       updateData.thumbnail = effectiveBanner;
       updateData.bannerUrl = effectiveBanner;
@@ -1345,6 +1366,9 @@ exports.updateCourse = async (req, res) => {
     }
 
     const updatedCourse = await Course.findOneAndUpdate(query, updateData, { new: true, runValidators: true });
+    if (shouldDeleteOldBanner) {
+      safeDeleteUnreferencedCloudinaryUrls([oldBanner]).catch(err => console.error('Failed safe Cloudinary cleanup for old course banner:', err));
+    }
     memoryCache.del('courses_list_');
 
     const serialized = await serializeCourse(updatedCourse, req);
@@ -1368,7 +1392,7 @@ exports.updateCourse = async (req, res) => {
     });
   } catch (error) {
     if (uploadedBannerUrl) {
-      deleteCloudinaryByUrl(uploadedBannerUrl).catch(err => console.error('Failed to cleanup banner on update failure:', err));
+      safeDeleteUnreferencedCloudinaryUrls([uploadedBannerUrl]).catch(err => console.error('Failed safe cleanup for uploaded banner:', err));
     }
     console.error('Update Course Error:', error);
     return res.status(500).json({
@@ -1397,7 +1421,7 @@ exports.deleteCourse = async (req, res) => {
 
     const bannerUrl = deletedCourse.courseBanner || deletedCourse.thumbnail || deletedCourse.bannerUrl;
     if (bannerUrl) {
-      deleteCloudinaryByUrl(bannerUrl).catch(err => console.error('Failed to delete course banner on delete:', err));
+      safeDeleteUnreferencedCloudinaryUrls([bannerUrl]).catch(err => console.error('Failed safe Cloudinary cleanup on course delete:', err));
     }
 
     void logAdminEvent(req, {
@@ -2199,7 +2223,7 @@ exports.addLesson = async (req, res) => {
       else filesList.push(...Object.values(req.files).flat());
     }
     filesList.forEach(f => {
-      if (f.secure_url) deleteCloudinaryByUrl(f.secure_url).catch(err => console.error('Cleanup failed:', err));
+      if (f.secure_url) safeDeleteUnreferencedCloudinaryUrls([f.secure_url]).catch(err => console.error('Safe cleanup failed:', err));
     });
 
     console.error("🔥 FULL DETAILED ERROR STACK (addLesson):", {
@@ -2724,7 +2748,7 @@ exports.updateLesson = async (req, res) => {
       else filesList.push(...Object.values(req.files).flat());
     }
     filesList.forEach(f => {
-      if (f.secure_url) deleteCloudinaryByUrl(f.secure_url).catch(err => console.error('Cleanup failed:', err));
+      if (f.secure_url) safeDeleteUnreferencedCloudinaryUrls([f.secure_url]).catch(err => console.error('Safe cleanup failed:', err));
     });
 
     console.error("🔥 FULL ERROR STACK (updateLesson):", error.stack || error);
@@ -2817,7 +2841,7 @@ exports.deleteLesson = async (req, res) => {
     await Promise.all(
       uniqueUrls.map(async (filePath) => {
         if (filePath && filePath.includes('cloudinary.com')) {
-          await deleteCloudinaryByUrl(filePath);
+          await safeDeleteUnreferencedCloudinaryUrls([filePath]);
           return;
         }
 
