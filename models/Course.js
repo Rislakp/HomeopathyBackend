@@ -365,7 +365,40 @@ courseSchema.path('courseBanner').get(function(v) {
   return v || getPrimaryBanner(this);
 });
 
-// Synchronize banner fields and draft/status flags on save
+const normalizeCourseStatusAndDraftFlag = (statusValue) => {
+  const normalized = String(statusValue || '').trim().toLowerCase();
+  if (normalized === 'published') return { status: 'Published', isDraft: false };
+  if (normalized === 'draft') return { status: 'Draft', isDraft: true };
+  if (normalized === 'archived') return { status: 'Archived', isDraft: false };
+  return null;
+};
+
+const syncCourseUpdateDraftFlag = function() {
+  const update = this.getUpdate();
+  if (!update || Array.isArray(update)) return;
+
+  // Normalize direct update fields into $set when the update uses operators.
+  if (update.status !== undefined && Object.keys(update).some((key) => key.startsWith('$'))) {
+    update.$set = update.$set || {};
+    update.$set.status = update.status;
+    delete update.status;
+  }
+
+  const statusTarget = update.$set?.status !== undefined
+    ? update.$set
+    : (update.status !== undefined
+      ? update
+      : (update.$setOnInsert?.status !== undefined ? update.$setOnInsert : null));
+  if (!statusTarget) return;
+
+  const normalized = normalizeCourseStatusAndDraftFlag(statusTarget.status);
+  if (!normalized) return;
+  statusTarget.status = normalized.status;
+  statusTarget.isDraft = normalized.isDraft;
+  this.setUpdate(update);
+};
+
+// Keep publication state consistent for document saves and query updates.
 courseSchema.pre('save', function(next) {
   const primary = getPrimaryBanner(this);
   if (primary) {
@@ -373,12 +406,10 @@ courseSchema.pre('save', function(next) {
     if (!this.bannerUrl) this.bannerUrl = primary;
     if (!this.courseBanner) this.courseBanner = primary;
   }
-  if (this.isDraft === true) {
-    this.status = 'Draft';
-  } else if (this.status === 'Draft') {
-    this.isDraft = true;
-  } else if (this.status === 'Published') {
-    this.isDraft = false;
+  const publicationState = normalizeCourseStatusAndDraftFlag(this.status);
+  if (publicationState) {
+    this.status = publicationState.status;
+    this.isDraft = publicationState.isDraft;
   }
   if (Array.isArray(this.modules)) {
     const nowMs = Date.now();
@@ -410,6 +441,10 @@ courseSchema.pre('save', function(next) {
   }
   next();
 });
+
+courseSchema.pre('findOneAndUpdate', syncCourseUpdateDraftFlag);
+courseSchema.pre('updateOne', syncCourseUpdateDraftFlag);
+courseSchema.pre('updateMany', syncCourseUpdateDraftFlag);
 
 // Virtual alias for description -> shortDescription
 courseSchema.virtual('description')
