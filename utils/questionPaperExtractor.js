@@ -1198,7 +1198,7 @@ function classifyStructuredStem(lines, fullStemText) {
   }
 
   // 3. Statement & Assumption / Conclusion / Argument
-  const mainStmtMatch = joined.match(/(?:^|\n)\s*(?:[•\-*]\s*)?Statement\s*[:\-]\s*([\s\S]+?)(?=\n\s*(Assumptions?|Conclusions?|Arguments?)(?:\s+(?:I|II|III|IV|1|2|3|4))?\s*[:\-])/i);
+  const mainStmtMatch = joined.match(/(?:^|\n)\s*(?:[•\-*]\s*)?Statement\s*[:\-]\s*([\s\S]+?)(?=\n\s*(Assumptions?|Conclusions?|Arguments?)(?:\s+(?:I|II|III|IV|1|2|3|4))?\s*(?:[:\-]|$))/i);
   if (mainStmtMatch) {
     const headingWord = mainStmtMatch[2].toLowerCase();
     const qType = headingWord.startsWith('assumption')
