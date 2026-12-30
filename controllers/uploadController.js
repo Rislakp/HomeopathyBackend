@@ -1,5 +1,6 @@
 const s3Service = require('../services/s3Service');
-const { deleteCloudinaryByUrl, parseCloudinaryUrl, cloudinary } = require('../config/cloudinary');
+const { cloudinary } = require('../config/cloudinary');
+const { safeDeleteUnreferencedS3Keys, safeDeleteUnreferencedCloudinaryUrls } = require('../utils/courseMediaRefHelper');
 const https = require('https');
 
 const getBaseUrl = (req) => {
@@ -350,10 +351,12 @@ exports.deleteFile = async (req, res) => {
 
     if (isS3Target && s3Service.isS3Configured()) {
       try {
-        await s3Service.deleteFile(target);
+        const keyToCheck = s3Service.getS3KeyFromUrl(target) || target;
+        const result = await safeDeleteUnreferencedS3Keys([keyToCheck]);
         return res.status(200).json({
           success: true,
-          message: 'File deleted from S3 successfully',
+          message: result.skipped.length ? 'File is still referenced and was not deleted.' : 'File deleted from S3 successfully',
+          skipped: result.skipped.length > 0,
         });
       } catch (s3Err) {
         console.warn('S3 deletion warning:', s3Err.message);
@@ -362,10 +365,11 @@ exports.deleteFile = async (req, res) => {
 
     // Cloudinary fallback or legacy URL deletion
     if (url && url.includes('cloudinary.com')) {
-      await deleteCloudinaryByUrl(url);
+      const result = await safeDeleteUnreferencedCloudinaryUrls([url]);
+      if (result.skipped.length) return res.status(200).json({ success: true, message: 'File is still referenced and was not deleted.', skipped: true });
     } else if (public_id && cloudinary && cloudinary.uploader) {
-      const rType = req.body.resource_type || 'image';
-      await cloudinary.uploader.destroy(public_id, { resource_type: rType }).catch(() => {});
+      const result = await safeDeleteUnreferencedCloudinaryUrls([public_id]);
+      if (result.skipped.length) return res.status(200).json({ success: true, message: 'File is still referenced and was not deleted.', skipped: true });
     }
 
     return res.status(200).json({
@@ -466,11 +470,16 @@ exports.deleteVideo = async (req, res) => {
     }
 
     if (s3Service.isS3Configured() && (targetKey || (url && url.includes('amazonaws.com')))) {
-      await s3Service.deleteFile(url || targetKey).catch(() => {});
+      const target = url || targetKey;
+      const keyToCheck = s3Service.getS3KeyFromUrl(target) || target;
+      const result = await safeDeleteUnreferencedS3Keys([keyToCheck]);
+      if (result.skipped.length) return res.status(200).json({ success: true, message: 'Video is still referenced and was not deleted.', skipped: true });
     } else if (url && url.includes('cloudinary.com')) {
-      await deleteCloudinaryByUrl(url).catch(() => {});
+      const result = await safeDeleteUnreferencedCloudinaryUrls([url]);
+      if (result.skipped.length) return res.status(200).json({ success: true, message: 'Video is still referenced and was not deleted.', skipped: true });
     } else if (targetKey && cloudinary.uploader) {
-      await cloudinary.uploader.destroy(targetKey, { resource_type: 'video' }).catch(() => {});
+      const result = await safeDeleteUnreferencedCloudinaryUrls([targetKey]);
+      if (result.skipped.length) return res.status(200).json({ success: true, message: 'Video is still referenced and was not deleted.', skipped: true });
     }
 
     return res.status(200).json({

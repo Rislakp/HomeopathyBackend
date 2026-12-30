@@ -284,6 +284,14 @@ const courseSchema = new mongoose.Schema({
     trim: true,
     default: '',
   },
+  batchStartDate: {
+    type: Date,
+    default: null,
+  },
+  batchEndDate: {
+    type: Date,
+    default: null,
+  },
   bulkAccessMode: {
     type: String,
     enum: ['all_unlocked', 'unlock_m1_only', 'scheduled_drip'],

@@ -13,6 +13,7 @@ const batchController = require('../controllers/batchController');
 const courseController = require('../controllers/courseController');
 const studentCurriculumController = require('../controllers/studentCurriculumController');
 const { safeDeleteUnreferencedS3Keys } = require('../utils/courseMediaRefHelper');
+const { safeDeleteUnreferencedCloudinaryUrls } = require('../utils/courseMediaRefHelper');
 
 function makeRes() {
   const res = { statusCode: 200, body: null };
@@ -161,6 +162,8 @@ test('batch-template, clone (zero S3 copy, saveAsDraft, unlock_m1_only, schedule
   assert.equal(cloneRes.statusCode, 201);
   assert.equal(cloneRes.body.data.isDraft, true);
   assert.equal(cloneRes.body.data.status, 'Draft');
+  assert.equal(cloneRes.body.data.batchStartDate, null);
+  assert.equal(cloneRes.body.data.batchEndDate, null);
   assert.equal(cloneRes.body.data.mediaRefCount, 3);
   assert.equal(s3DeleteCalls, 0);
 
@@ -169,6 +172,37 @@ test('batch-template, clone (zero S3 copy, saveAsDraft, unlock_m1_only, schedule
   assert.equal(cloned.modules[1].accessState, 'locked');
   assert.equal(cloned.modules[0].lessons[0].videoS3Key, 'videos/shared-organon-1.mp4');
   assert.equal(cloned.modules[0].lessons[0].pdfNotes[0].s3Key, 'pdfs/shared-notes-1.pdf');
+
+  // Dates are accepted and persisted on a fresh draft course by default.
+  const datedCloneRes = makeRes();
+  await batchController.cloneCourseAsBatch(
+    {
+      params: { sourceCourseId: String(sourceId) },
+      body: {
+        courseTitle: 'AIAPGET — Batch 3',
+        batchTag: 'Batch 3',
+        batchStartDate: '2027-01-01',
+        batchEndDate: '2027-06-30',
+      },
+    },
+    datedCloneRes
+  );
+  assert.equal(datedCloneRes.statusCode, 201);
+  assert.equal(datedCloneRes.body.data.status, 'Draft');
+  const datedClone = savedCourses.get(datedCloneRes.body.data.courseId);
+  assert.equal(datedClone.batchTag, 'Batch 3');
+  assert.equal(datedClone.batchStartDate.toISOString(), '2027-01-01T00:00:00.000Z');
+  assert.equal(datedClone.batchEndDate.toISOString(), '2027-06-30T00:00:00.000Z');
+
+  const badDatesRes = makeRes();
+  await batchController.cloneCourseAsBatch(
+    {
+      params: { sourceCourseId: String(sourceId) },
+      body: { courseTitle: 'Bad dates', batchTag: 'Batch X', batchStartDate: '2027-07-01', batchEndDate: '2027-06-01' },
+    },
+    badDatesRes
+  );
+  assert.equal(badDatesRes.statusCode, 400);
 
   // 4. Publish draft batch
   const pubRes = makeRes();
@@ -193,6 +227,40 @@ test('batch-template, clone (zero S3 copy, saveAsDraft, unlock_m1_only, schedule
   assert.equal(modRes.statusCode, 200);
   assert.equal(modRes.body.data.accessState, 'scheduled');
   assert.equal(modRes.body.data.unlockAt, '2027-01-15T09:00:00.000+05:30');
+});
+
+test('shared course media references prevent S3 and Cloudinary deletion', async (t) => {
+  const originalFind = Course.find;
+  const originalDeleteFile = s3Service.deleteFile;
+  let s3Deletes = 0;
+  Course.find = () => ({
+    select: () => ({
+      lean: async () => [{
+        thumbnail: '',
+        bannerUrl: '',
+        courseBanner: '',
+        thumbnailMedia: null,
+        modules: [{ lessons: [{
+          videoUrl: 'https://res.cloudinary.com/demo/video/upload/v123/videos/shared.mp4',
+          videoS3Key: 'videos/shared.mp4',
+          s3Key: 'videos/shared.mp4',
+        }] }],
+      }],
+    }),
+  });
+  s3Service.deleteFile = async () => { s3Deletes += 1; };
+  t.after(() => {
+    Course.find = originalFind;
+    s3Service.deleteFile = originalDeleteFile;
+  });
+
+  const s3Result = await safeDeleteUnreferencedS3Keys(['videos/shared.mp4']);
+  const cloudinaryResult = await safeDeleteUnreferencedCloudinaryUrls([
+    'https://res.cloudinary.com/demo/video/upload/v999/videos/shared.mp4',
+  ]);
+  assert.equal(s3Result.skipped.length, 1);
+  assert.equal(cloudinaryResult.skipped.length, 1);
+  assert.equal(s3Deletes, 0);
 });
 
 test('IST drip evaluation unlocks scheduled modules at/after unlockAt and blocks before unlockAt', () => {
