@@ -278,34 +278,188 @@ exports.getExpiringSoonSubscriptions = async (req, res) => {
   }
 };
 
+const EXPIRY_NOTIFICATION_TYPES = AdminNotification.EXPIRY_NOTIFICATION_TYPES || [
+  '7 Days Remaining',
+  '3 Days Remaining',
+  '1 Day Remaining',
+  'Subscription Expired',
+];
+
+const BUCKET_TO_TYPE = AdminNotification.BUCKET_TO_TYPE || {
+  '7_days_remaining': '7 Days Remaining',
+  '3_days_remaining': '3 Days Remaining',
+  '1_day_remaining': '1 Day Remaining',
+  expired: 'Subscription Expired',
+};
+
+const TYPE_TO_BUCKET = AdminNotification.TYPE_TO_BUCKET || {
+  '7 Days Remaining': '7_days_remaining',
+  '3 Days Remaining': '3_days_remaining',
+  '1 Day Remaining': '1_day_remaining',
+  'Subscription Expired': 'expired',
+};
+
+function resolveExpiryNotificationType(rawTypeOrBucket) {
+  if (rawTypeOrBucket === undefined || rawTypeOrBucket === null) return null;
+  const val = String(rawTypeOrBucket).trim();
+  if (!val || val.toLowerCase() === 'all') return null;
+  if (BUCKET_TO_TYPE[val.toLowerCase()]) return BUCKET_TO_TYPE[val.toLowerCase()];
+  if (EXPIRY_NOTIFICATION_TYPES.includes(val)) return val;
+  return undefined; // explicitly invalid / non-expiry type
+}
+
+function hydrateAdminNotification(doc, courseTitleMap = new Map()) {
+  const plain = typeof doc?.toObject === 'function' ? doc.toObject() : { ...doc };
+  const rawStudent = plain.studentId;
+  const studentObj =
+    rawStudent && typeof rawStudent === 'object' && !(rawStudent instanceof mongoose.Types.ObjectId)
+      ? rawStudent
+      : null;
+  const rawSub = plain.subscriptionId;
+  const subObj =
+    rawSub && typeof rawSub === 'object' && !(rawSub instanceof mongoose.Types.ObjectId)
+      ? rawSub
+      : null;
+  const meta = plain.metadata && typeof plain.metadata === 'object' ? plain.metadata : {};
+
+  const studentId = studentObj?._id
+    ? String(studentObj._id)
+    : rawStudent
+      ? String(rawStudent)
+      : '';
+  const studentName =
+    (studentObj?.name && String(studentObj.name).trim()) ||
+    (meta.studentName && String(meta.studentName).trim()) ||
+    'Unknown Student';
+  const studentEmail =
+    (studentObj?.email && String(studentObj.email).trim()) ||
+    (meta.studentEmail && String(meta.studentEmail).trim()) ||
+    '';
+
+  const courseRefId = studentObj?.courseRef ? String(studentObj.courseRef) : '';
+  const courseName =
+    (meta.courseName && String(meta.courseName).trim()) ||
+    (courseRefId && courseTitleMap.get(courseRefId)) ||
+    (studentObj?.course && String(studentObj.course).trim()) ||
+    (studentObj?.preferredCourse && String(studentObj.preferredCourse).trim()) ||
+    '';
+
+  const planName =
+    (subObj?.plan && String(subObj.plan).trim()) ||
+    (meta.plan && String(meta.plan).trim()) ||
+    (meta.planName && String(meta.planName).trim()) ||
+    '';
+  const expiresAt = subObj?.expiryDate || meta.expiryDate || meta.expiresAt || null;
+  const reminderBucket = TYPE_TO_BUCKET[plain.type] || null;
+
+  return {
+    ...plain,
+    studentId,
+    studentName,
+    studentEmail,
+    courseName,
+    planName,
+    expiresAt,
+    reminderBucket,
+    isRead: Boolean(plain.isRead),
+    createdAt: plain.createdAt || null,
+  };
+}
+
 // 10. GET /api/admin/notifications
 exports.getAdminNotifications = async (req, res) => {
   try {
-    const filter = {};
-    if (req.query.type) filter.type = req.query.type;
+    const requestedBucketOrType = req.query.bucket ?? req.query.type;
+    const resolvedType = resolveExpiryNotificationType(requestedBucketOrType);
+
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.max(1, Math.min(100, parseInt(req.query.limit, 10) || 50));
+    const skip = (page - 1) * limit;
+
+    const expiryScopeFilter = { type: { $in: EXPIRY_NOTIFICATION_TYPES } };
+
+    // Explicitly requested an excluded or unknown type (e.g., "Subscription Renewed Successfully")
+    if (resolvedType === undefined) {
+      const unreadCount = await AdminNotification.countDocuments({
+        ...expiryScopeFilter,
+        isRead: false,
+      });
+      return res.status(200).json({
+        success: true,
+        count: 0,
+        totalCount: 0,
+        page,
+        limit,
+        unreadCount,
+        data: [],
+      });
+    }
+
+    const baseFilter = resolvedType ? { type: resolvedType } : { ...expiryScopeFilter };
+    const filter = { ...baseFilter };
+
+    const readStatus = String(req.query.readStatus || req.query.status || '').toLowerCase().trim();
     if (req.query.isRead !== undefined) {
       filter.isRead = String(req.query.isRead).toLowerCase() === 'true';
-    } else if (req.query.status === 'unread') {
+    } else if (readStatus === 'unread') {
       filter.isRead = false;
-    } else if (req.query.status === 'read') {
+    } else if (readStatus === 'read') {
       filter.isRead = true;
     }
 
-    const limit = Math.max(1, Math.min(100, parseInt(req.query.limit, 10) || 50));
-    const [notifications, unreadCount] = await Promise.all([
-      AdminNotification.find(filter)
-        .populate('studentId', 'name email')
-        .sort({ createdAt: -1 })
-        .limit(limit)
-        .lean(),
-      AdminNotification.countDocuments({ isRead: false }),
+    let query = AdminNotification.find(filter);
+    if (typeof query.populate === 'function') {
+      query = query.populate('studentId', 'name email course preferredCourse courseRef');
+    }
+    if (typeof query.populate === 'function') {
+      query = query.populate('subscriptionId', 'plan expiryDate status remainingDays');
+    }
+    if (typeof query.sort === 'function') {
+      query = query.sort({ createdAt: -1 });
+    }
+    if (typeof query.skip === 'function') {
+      query = query.skip(skip);
+    }
+    if (typeof query.limit === 'function') {
+      query = query.limit(limit);
+    }
+
+    const [rawNotifications, totalCount, unreadCount] = await Promise.all([
+      query.lean(),
+      AdminNotification.countDocuments(filter),
+      AdminNotification.countDocuments({ ...baseFilter, isRead: false }),
     ]);
+
+    const courseIds = new Set();
+    for (const item of rawNotifications) {
+      const courseRef = item?.studentId?.courseRef;
+      if (courseRef && mongoose.Types.ObjectId.isValid(String(courseRef))) {
+        courseIds.add(String(courseRef));
+      }
+    }
+
+    const courseTitleMap = new Map();
+    if (courseIds.size > 0 && typeof Course.find === 'function') {
+      try {
+        const courseDocs = await Course.find({ _id: { $in: Array.from(courseIds) } })
+          .select('title name')
+          .lean();
+        for (const c of courseDocs || []) {
+          courseTitleMap.set(String(c._id), (c.title || c.name || '').trim());
+        }
+      } catch (_) {}
+    }
+
+    const data = rawNotifications.map((doc) => hydrateAdminNotification(doc, courseTitleMap));
 
     return res.status(200).json({
       success: true,
-      count: notifications.length,
+      count: data.length,
+      totalCount,
+      page,
+      limit,
       unreadCount,
-      data: notifications,
+      data,
     });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
@@ -326,7 +480,15 @@ exports.markNotificationRead = async (req, res) => {
     if (!updated) {
       return res.status(404).json({ success: false, message: 'Notification not found.' });
     }
-    return res.status(200).json({ success: true, data: updated });
+    const unreadCount = await AdminNotification.countDocuments({
+      type: { $in: EXPIRY_NOTIFICATION_TYPES },
+      isRead: false,
+    });
+    return res.status(200).json({
+      success: true,
+      unreadCount,
+      data: hydrateAdminNotification(updated),
+    });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
@@ -335,13 +497,24 @@ exports.markNotificationRead = async (req, res) => {
 // 12. PATCH /api/admin/notifications/read-all
 exports.markAllNotificationsRead = async (req, res) => {
   try {
+    const requestedBucketOrType = req.query?.bucket ?? req.query?.type ?? req.body?.bucket ?? req.body?.type;
+    const resolvedType = resolveExpiryNotificationType(requestedBucketOrType);
+    const scopeFilter = resolvedType
+      ? { type: resolvedType, isRead: false }
+      : { type: { $in: EXPIRY_NOTIFICATION_TYPES }, isRead: false };
+
     const result = await AdminNotification.updateMany(
-      { isRead: false },
+      scopeFilter,
       { $set: { isRead: true, readAt: new Date() } }
     );
+    const unreadCount = await AdminNotification.countDocuments({
+      type: { $in: EXPIRY_NOTIFICATION_TYPES },
+      isRead: false,
+    });
     return res.status(200).json({
       success: true,
       modifiedCount: result.modifiedCount ?? result.nModified ?? 0,
+      unreadCount,
     });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
@@ -357,8 +530,17 @@ exports.sendManualSubscriptionReminder = async (req, res) => {
     }
     const sub = await Subscription.findOne({ studentId: student._id });
     const state = computeSubscriptionState({ plan: sub?.plan, expiryDate: sub?.expiryDate });
-    let reminderType = req.body?.type;
-    if (!reminderType) {
+    let reminderType = req.body?.type || req.body?.bucket;
+    if (reminderType) {
+      const resolved = resolveExpiryNotificationType(reminderType);
+      if (!resolved) {
+        return res.status(400).json({
+          success: false,
+          message: 'Reminder type must be one of: 7 Days Remaining, 3 Days Remaining, 1 Day Remaining, Subscription Expired.',
+        });
+      }
+      reminderType = resolved;
+    } else {
       if (state.status === 'Expired') reminderType = 'Subscription Expired';
       else if (state.remainingDays <= 1) reminderType = '1 Day Remaining';
       else if (state.remainingDays <= 3) reminderType = '3 Days Remaining';
@@ -373,7 +555,13 @@ exports.sendManualSubscriptionReminder = async (req, res) => {
       title: `Subscription Reminder: ${reminderType}`,
       message: req.body?.message || `${student.name || 'Student'}: ${reminderType}.`,
       fcmToken: student.fcmToken || '',
-      metadata: { manual: true, remainingDays: state.remainingDays },
+      metadata: {
+        manual: true,
+        remainingDays: state.remainingDays,
+        studentName: student.name || '',
+        studentEmail: student.email || '',
+        planName: sub?.plan || '',
+      },
     });
 
     if (sub) {
@@ -384,7 +572,13 @@ exports.sendManualSubscriptionReminder = async (req, res) => {
 
     return res.status(201).json({
       success: true,
-      data: notifRes.notification,
+      data: hydrateAdminNotification({
+        ...(typeof notifRes.notification?.toObject === 'function'
+          ? notifRes.notification.toObject()
+          : notifRes.notification),
+        studentId: student,
+        subscriptionId: sub || null,
+      }),
     });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });

@@ -1,10 +1,28 @@
 const mongoose = require('mongoose');
 
-const NOTIFICATION_TYPES = [
+const EXPIRY_NOTIFICATION_TYPES = [
   '7 Days Remaining',
   '3 Days Remaining',
   '1 Day Remaining',
   'Subscription Expired',
+];
+
+const BUCKET_TO_TYPE = {
+  '7_days_remaining': '7 Days Remaining',
+  '3_days_remaining': '3 Days Remaining',
+  '1_day_remaining': '1 Day Remaining',
+  expired: 'Subscription Expired',
+};
+
+const TYPE_TO_BUCKET = {
+  '7 Days Remaining': '7_days_remaining',
+  '3 Days Remaining': '3_days_remaining',
+  '1 Day Remaining': '1_day_remaining',
+  'Subscription Expired': 'expired',
+};
+
+const NOTIFICATION_TYPES = [
+  ...EXPIRY_NOTIFICATION_TYPES,
   'Subscription Renewed Successfully',
 ];
 
@@ -72,3 +90,6 @@ module.exports =
   mongoose.models.AdminNotification ||
   mongoose.model('AdminNotification', adminNotificationSchema);
 module.exports.NOTIFICATION_TYPES = NOTIFICATION_TYPES;
+module.exports.EXPIRY_NOTIFICATION_TYPES = EXPIRY_NOTIFICATION_TYPES;
+module.exports.BUCKET_TO_TYPE = BUCKET_TO_TYPE;
+module.exports.TYPE_TO_BUCKET = TYPE_TO_BUCKET;
