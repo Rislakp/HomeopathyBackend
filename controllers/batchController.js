@@ -109,9 +109,26 @@ exports.cloneCourseAsBatch = async (req, res) => {
     }
 
     const body = req.body || {};
-    const courseTitle = String(body.courseTitle ?? body.title ?? `${source.courseTitle} — Batch 2`).trim();
+    const courseTitle = String(body.courseTitle ?? body.title ?? `${source.courseTitle} - Copy`).trim();
     if (!courseTitle) {
       return res.status(400).json({ success: false, message: 'courseTitle is required.' });
+    }
+    const batchTag = String(body.batchTag ?? '').trim();
+
+    const parseOptionalDate = (value, fieldName) => {
+      if (value === undefined || value === null || value === '') return null;
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) {
+        const err = new Error(`${fieldName} must be a valid date.`);
+        err.statusCode = 400;
+        throw err;
+      }
+      return date;
+    };
+    const batchStartDate = parseOptionalDate(body.batchStartDate, 'batchStartDate');
+    const batchEndDate = parseOptionalDate(body.batchEndDate, 'batchEndDate');
+    if (batchStartDate && batchEndDate && batchEndDate < batchStartDate) {
+      return res.status(400).json({ success: false, message: 'batchEndDate must be on or after batchStartDate.' });
     }
 
     const price = body.price !== undefined ? Number(body.price) : Number(source.price ?? 0);
@@ -120,8 +137,7 @@ exports.cloneCourseAsBatch = async (req, res) => {
     }
 
     const duration = body.duration !== undefined ? String(body.duration).trim() : (source.duration || '');
-    const batchTag = String(body.batchTag ?? '').trim();
-    const isDraft = Boolean(body.isDraft ?? body.saveAsDraft ?? false);
+    const isDraft = true;
     const bulkAccessMode = body.bulkAccessMode ? String(body.bulkAccessMode).trim() : 'all_unlocked';
     if (!BULK_ACCESS_MODES.has(bulkAccessMode)) {
       return res.status(400).json({
@@ -211,6 +227,8 @@ exports.cloneCourseAsBatch = async (req, res) => {
       sourceCourseId: source._id,
       clonedFromCourseId: source._id,
       batchTag,
+      batchStartDate,
+      batchEndDate,
       bulkAccessMode,
       mediaRefCount,
     };
@@ -255,6 +273,8 @@ exports.cloneCourseAsBatch = async (req, res) => {
         customCourseId: newBatch.courseId || null,
         title: newBatch.courseTitle,
         batchTag: newBatch.batchTag,
+        batchStartDate: newBatch.batchStartDate,
+        batchEndDate: newBatch.batchEndDate,
         status: newBatch.status,
         isDraft: newBatch.isDraft,
         sourceCourseId: String(source._id),

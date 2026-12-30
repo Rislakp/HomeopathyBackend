@@ -5,7 +5,7 @@ const s3Service = require('../services/s3Service');
 const { s3Client, bucket } = require('../config/s3');
 const { GetObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
-const { deleteCloudinaryByUrl } = require('../config/cloudinary');
+const { safeDeleteUnreferencedS3Keys, safeDeleteUnreferencedCloudinaryUrls } = require('../utils/courseMediaRefHelper');
 const { encodeSignedUrl, S3_MEDIA_URL_TTL_SECONDS } = require('../utils/s3MediaSigner');
 const { isCloudFrontConfigured, signCloudFrontPlaybackUrl, resolveCloudFrontPlaybackUrl } = require('../utils/cloudFrontMediaSigner');
 
@@ -461,9 +461,10 @@ exports.deleteDemoVideo = async (req, res) => {
 
     if (deletedVideo.videoUrl) {
       if (deletedVideo.videoUrl.includes('cloudinary.com')) {
-        await deleteCloudinaryByUrl(deletedVideo.videoUrl).catch(() => {});
+        await safeDeleteUnreferencedCloudinaryUrls([deletedVideo.videoUrl]).catch(() => {});
       } else if (s3Service.isS3Configured() || deletedVideo.videoUrl.includes('amazonaws.com')) {
-        await s3Service.deleteFile(deletedVideo.videoUrl).catch(() => {});
+        const key = s3Service.getS3KeyFromUrl(deletedVideo.videoUrl) || deletedVideo.videoUrl;
+        await safeDeleteUnreferencedS3Keys([key]).catch(() => {});
       }
     }
 

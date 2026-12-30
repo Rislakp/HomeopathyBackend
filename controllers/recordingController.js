@@ -3,9 +3,9 @@ const Recording = require('../models/Recording');
 const Course = require('../models/Course');
 const mongoose = require('mongoose');
 const s3Service = require('../services/s3Service');
+const { safeDeleteUnreferencedS3Keys, safeDeleteUnreferencedCloudinaryUrls } = require('../utils/courseMediaRefHelper');
 const {
   isCloudinaryConfigured,
-  deleteCloudinaryByUrl,
   uploadBufferToCloudinary,
 } = require('../config/cloudinary');
 const { verifyStudentCourseAccess } = require('../utils/courseAccessHelper');
@@ -875,9 +875,10 @@ exports.uploadRecordingVideo = async (req, res) => {
   } catch (error) {
     if (req.uploadedSecureUrl) {
       if (req.uploadedSecureUrl.includes('cloudinary.com')) {
-        deleteCloudinaryByUrl(req.uploadedSecureUrl).catch(err => console.error('Failed to cleanup recording video on save failure:', err));
+        safeDeleteUnreferencedCloudinaryUrls([req.uploadedSecureUrl]).catch(err => console.error('Failed safe cleanup for recording video:', err));
       } else if (s3Service.isS3Configured()) {
-        s3Service.deleteFile(req.uploadedSecureUrl).catch(err => console.error('Failed to cleanup S3 recording video:', err));
+        const key = s3Service.getS3KeyFromUrl(req.uploadedSecureUrl) || req.uploadedSecureUrl;
+        safeDeleteUnreferencedS3Keys([key]).catch(err => console.error('Failed safe cleanup for S3 recording video:', err));
       }
     }
     console.error('========== UPLOAD RECORDING VIDEO ERROR ==========');
@@ -923,35 +924,17 @@ exports.deleteRecording = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Recording document not found' });
     }
 
-    // 4. Clean up storage asset before removing database record
+    // 4. Remove the record, then delete storage only if no Course still references it.
     const targetAsset = recording.s3Key || recording.recordedVideoUrl || recording.recordingFileUrl || '';
     const isS3Storage = recording.storageProvider === 's3' || (recording.s3Key && recording.s3Key.length > 0) || (typeof targetAsset === 'string' && targetAsset.includes('amazonaws.com'));
 
-    if (isS3Storage && s3Service.isS3Configured() && targetAsset) {
-      try {
-        await s3Service.deleteFile(targetAsset);
-      } catch (s3Err) {
-        // If the S3 error indicates the object is already gone (404 / NoSuchKey), proceed with DB deletion
-        const isNotFound = s3Err.name === 'NoSuchKey' || s3Err.name === 'NotFound' || s3Err.$metadata?.httpStatusCode === 404;
-        if (!isNotFound) {
-          console.error('[Delete Recording] S3 asset deletion failed:', s3Err.message);
-          return res.status(500).json({
-            success: false,
-            message: 'Failed to delete S3 video asset. Recording document was not removed.',
-            error: s3Err.message,
-          });
-        }
-      }
-    } else if (targetAsset && (recording.storageProvider === 'cloudinary' || (typeof targetAsset === 'string' && targetAsset.includes('cloudinary.com')))) {
-      try {
-        await deleteCloudinaryByUrl(targetAsset);
-      } catch (cloudErr) {
-        console.warn('[Delete Recording] Cloudinary cleanup warning:', cloudErr.message);
-      }
-    }
-
-    // 5. Only remove MongoDB record after storage cleanup succeeds or is confirmed non-existent
     await Recording.findByIdAndDelete(recording._id);
+    if (targetAsset && isS3Storage && s3Service.isS3Configured()) {
+      const key = s3Service.getS3KeyFromUrl(targetAsset) || targetAsset;
+      await safeDeleteUnreferencedS3Keys([key]);
+    } else if (targetAsset && (recording.storageProvider === 'cloudinary' || targetAsset.includes('cloudinary.com'))) {
+      await safeDeleteUnreferencedCloudinaryUrls([targetAsset]);
+    }
 
     void logAdminEvent(req, {
       actionType: 'live_class_deleted',
