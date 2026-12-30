@@ -50,7 +50,12 @@ async function runSubscriptionSweep({ now = new Date() } = {}) {
   }
 }
 
-function startSubscriptionSweeper() {
+function startSubscriptionSweeper({ runOnStartup = true } = {}) {
+  if (runOnStartup) {
+    void runSubscriptionSweep().catch((err) => {
+      console.error('[SubscriptionSweeper] Startup sweep failed:', err.message);
+    });
+  }
   if (intervalHandle) return intervalHandle;
   intervalHandle = setInterval(() => {
     void runSubscriptionSweep().catch((err) => {
@@ -63,9 +68,14 @@ function startSubscriptionSweeper() {
   return intervalHandle;
 }
 
+async function triggerSubscriptionSweepOnDemand({ now = new Date() } = {}) {
+  return runSubscriptionSweep({ now });
+}
+
 module.exports = {
   acquireSweeperLock,
   releaseSweeperLock,
   runSubscriptionSweep,
   startSubscriptionSweeper,
+  triggerSubscriptionSweepOnDemand,
 };

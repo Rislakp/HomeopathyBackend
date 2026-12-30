@@ -106,7 +106,54 @@ async function createSubscriptionNotification({
   };
 }
 
+const EXPIRY_REMINDER_TYPES = [
+  '7 Days Remaining',
+  '3 Days Remaining',
+  '1 Day Remaining',
+  'Subscription Expired',
+];
+
+async function resolvePriorExpiryNotifications(
+  studentId,
+  { now = new Date(), reason = 'renewed' } = {}
+) {
+  if (!studentId) return { adminResolved: 0, studentResolved: 0 };
+  const update = {
+    $set: {
+      isRead: true,
+      readAt: now,
+      'metadata.superseded': true,
+      'metadata.supersededReason': reason,
+      'metadata.supersededAt': now.toISOString(),
+    },
+  };
+  const filter = {
+    studentId,
+    type: { $in: EXPIRY_REMINDER_TYPES },
+    isRead: false,
+  };
+
+  let adminResolved = 0;
+  let studentResolved = 0;
+  try {
+    if (typeof AdminNotification.updateMany === 'function') {
+      const res = await AdminNotification.updateMany(filter, update);
+      adminResolved = res?.modifiedCount ?? res?.nModified ?? 0;
+    }
+  } catch (_) {}
+
+  try {
+    if (typeof StudentNotification.updateMany === 'function') {
+      const res = await StudentNotification.updateMany(filter, update);
+      studentResolved = res?.modifiedCount ?? res?.nModified ?? 0;
+    }
+  } catch (_) {}
+
+  return { adminResolved, studentResolved };
+}
+
 module.exports = {
   sendFcmPushIfConfigured,
   createSubscriptionNotification,
+  resolvePriorExpiryNotifications,
 };

@@ -2,9 +2,25 @@ const mongoose = require('mongoose');
 const Student = require('../models/Student');
 const Subscription = require('../models/Subscription');
 const SubscriptionRenewalHistory = require('../models/SubscriptionRenewalHistory');
-const { createSubscriptionNotification } = require('./notificationService');
+const {
+  createSubscriptionNotification,
+  resolvePriorExpiryNotifications,
+} = require('./notificationService');
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
+function toIstDateKey(date) {
+  const d = new Date(date);
+  if (Number.isNaN(d.getTime())) return '';
+  return new Date(d.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+function startOfIstDayUtcMs(date) {
+  const d = new Date(date);
+  const shifted = new Date(d.getTime() + IST_OFFSET_MS);
+  return Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) - IST_OFFSET_MS;
+}
 
 const PLAN_MONTHS = Object.freeze({
   Quarterly: 3,
@@ -48,7 +64,8 @@ function computeSubscriptionState({ plan, expiryDate, now = new Date() }) {
   if (diffMs < 0) {
     return { status: 'Expired', remainingDays: 0 };
   }
-  const remainingDays = Math.ceil(diffMs / MS_PER_DAY);
+  const istDayDiff = Math.round((startOfIstDayUtcMs(exp) - startOfIstDayUtcMs(now)) / MS_PER_DAY);
+  const remainingDays = istDayDiff <= 0 ? (diffMs > 0 ? 1 : 0) : istDayDiff;
   if (remainingDays <= 7) {
     return { status: 'Expiring Soon', remainingDays };
   }
@@ -195,6 +212,7 @@ async function upsertStudentSubscription(
     throw err;
   }
 
+  const prevExpiryMs = sub?.expiryDate ? new Date(sub.expiryDate).getTime() : 0;
   const state = computeSubscriptionState({ plan, expiryDate, now });
   sub.plan = plan;
   sub.startDate = startDate;
@@ -205,6 +223,13 @@ async function upsertStudentSubscription(
   await sub.save();
 
   await syncStudentSubscriptionFields(studentId, sub);
+
+  if (expiryDate.getTime() > prevExpiryMs && expiryDate.getTime() > now.getTime()) {
+    await resolvePriorExpiryNotifications(studentId, {
+      now,
+      reason: isUpdate ? 'expiry_advanced' : 'subscription_created',
+    });
+  }
 
   await SubscriptionRenewalHistory.create({
     studentId,
@@ -313,6 +338,8 @@ async function renewStudentSubscription(
 
   await syncStudentSubscriptionFields(studentId, sub);
 
+  await resolvePriorExpiryNotifications(studentId, { now, reason: 'renewed' });
+
   const history = await SubscriptionRenewalHistory.create({
     studentId,
     subscriptionId: sub._id,
@@ -360,10 +387,13 @@ function resolveAutoReminderType(state) {
 
 async function syncAllSubscriptionStatuses({ now = new Date() } = {}) {
   const subs = await Subscription.find({ plan: { $ne: 'None' } });
+  const seenStudentIds = new Set();
   let updatedCount = 0;
   let notificationsCreated = 0;
 
-  for (const sub of subs) {
+  async function processSubscriptionDoc(sub, studentCache = null) {
+    if (!sub || !sub.studentId) return;
+    seenStudentIds.add(String(sub.studentId));
     const state = computeSubscriptionState({
       plan: sub.plan,
       expiryDate: sub.expiryDate,
@@ -381,9 +411,11 @@ async function syncAllSubscriptionStatuses({ now = new Date() } = {}) {
 
     const reminderType = resolveAutoReminderType(state);
     if (reminderType && sub.expiryDate) {
-      const cycleKey = new Date(sub.expiryDate).toISOString().slice(0, 10);
+      const cycleKey = toIstDateKey(sub.expiryDate);
       const dedupeKey = `${sub.studentId}:${cycleKey}:${reminderType}`;
-      const student = await Student.findById(sub.studentId).select('name fcmToken').lean();
+      const student =
+        studentCache ||
+        (await Student.findById(sub.studentId).select('name fcmToken').lean());
       const notifRes = await createSubscriptionNotification({
         type: reminderType,
         studentId: sub.studentId,
@@ -392,12 +424,17 @@ async function syncAllSubscriptionStatuses({ now = new Date() } = {}) {
         title: `Subscription Reminder: ${reminderType}`,
         message: `${student?.name || 'Student'} (${sub.plan}): ${reminderType}.`,
         studentTitle: `Subscription ${reminderType}`,
-        studentMessage: reminderType === 'Subscription Expired'
-          ? `Your ${sub.plan} subscription has expired. Renew to continue accessing premium courses.`
-          : `Your ${sub.plan} subscription has ${reminderType.toLowerCase()}.`,
+        studentMessage:
+          reminderType === 'Subscription Expired'
+            ? `Your ${sub.plan} subscription has expired. Renew to continue accessing premium courses.`
+            : `Your ${sub.plan} subscription has ${reminderType.toLowerCase()}.`,
         dedupeKey,
         fcmToken: student?.fcmToken || '',
-        metadata: { plan: sub.plan, remainingDays: state.remainingDays, expiryDate: sub.expiryDate },
+        metadata: {
+          plan: sub.plan,
+          remainingDays: state.remainingDays,
+          expiryDate: sub.expiryDate,
+        },
       });
       if (notifRes.created || notifRes.studentCreated) {
         sub.lastReminderType = reminderType;
@@ -408,12 +445,75 @@ async function syncAllSubscriptionStatuses({ now = new Date() } = {}) {
     }
   }
 
-  return { scannedCount: subs.length, updatedCount, notificationsCreated };
+  for (const sub of subs) {
+    await processSubscriptionDoc(sub);
+  }
+
+  // Include legacy Student-only subscription records that lack a Subscription document
+  let legacyStudents = [];
+  if (typeof Student.find === 'function') {
+    try {
+      const legacyFilter = {
+        _id: { $nin: Array.from(seenStudentIds) },
+        $or: [
+          { subscription: { $in: ['Quarterly', 'Half Yearly', 'Yearly'] } },
+          { subscriptionExpiresAt: { $ne: null } },
+        ],
+      };
+      let legacyQuery = Student.find(legacyFilter);
+      if (legacyQuery && typeof legacyQuery.select === 'function') {
+        legacyQuery = legacyQuery.select(
+          'name fcmToken subscription subscriptionStatus subscriptionExpiresAt joinedDate createdAt'
+        );
+      }
+      legacyStudents =
+        legacyQuery && typeof legacyQuery.lean === 'function'
+          ? await legacyQuery.lean()
+          : await legacyQuery;
+    } catch (_) {
+      legacyStudents = [];
+    }
+  }
+
+  let legacySyncedCount = 0;
+  if (Array.isArray(legacyStudents)) {
+    for (const st of legacyStudents) {
+      if (!st || !st._id) continue;
+      const plan = normalizePlan(st.subscription);
+      if (!plan || plan === 'None') continue;
+      const startDate = st.joinedDate || st.createdAt || now;
+      const expiryDate = st.subscriptionExpiresAt || computeExpiryDate(new Date(startDate), plan);
+      if (!expiryDate) continue;
+
+      const state = computeSubscriptionState({ plan, expiryDate, now });
+      const subDoc = new Subscription({
+        studentId: st._id,
+        plan,
+        startDate,
+        expiryDate,
+        status: state.status,
+        remainingDays: state.remainingDays,
+        lastStatusSyncedAt: now,
+      });
+      await subDoc.save();
+      legacySyncedCount += 1;
+      await processSubscriptionDoc(subDoc, st);
+    }
+  }
+
+  return {
+    scannedCount: subs.length + legacySyncedCount,
+    legacySyncedCount,
+    updatedCount,
+    notificationsCreated,
+  };
 }
 
 module.exports = {
   normalizePlan,
   addDays,
+  toIstDateKey,
+  startOfIstDayUtcMs,
   computeExpiryDate,
   computeSubscriptionState,
   formatSubscriptionResponse,

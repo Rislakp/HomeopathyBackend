@@ -3,9 +3,14 @@ const assert = require('node:assert/strict');
 const mongoose = require('mongoose');
 
 const AdminNotification = require('../models/AdminNotification');
+const StudentNotification = require('../models/StudentNotification');
 const Course = require('../models/Course');
 const Student = require('../models/Student');
 const Subscription = require('../models/Subscription');
+const SubscriptionRenewalHistory = require('../models/SubscriptionRenewalHistory');
+const SubscriptionJobLock = require('../models/SubscriptionJobLock');
+const subscriptionService = require('../services/subscriptionService');
+const subscriptionSweeper = require('../services/subscriptionSweeper');
 const controller = require('../controllers/subscriptionManagementController');
 
 function makeRes() {
@@ -209,4 +214,203 @@ test('markAllNotificationsRead scopes to expiry types and sendManualSubscription
     resBadReminder
   );
   assert.equal(resBadReminder.statusCode, 400);
+});
+
+test('IST day-boundary math and toIstDateKey avoid UTC vs IST off-by-1-day mismatches', () => {
+  // 2026-12-29T20:00:00Z = 2026-12-30 01:30 IST
+  const now = new Date('2026-12-29T20:00:00.000Z');
+  // 2027-01-06T18:00:00Z = 2027-01-06 23:30 IST (exactly 7 IST calendar days after 2026-12-30)
+  const expiry = new Date('2027-01-06T18:00:00.000Z');
+
+  const state = subscriptionService.computeSubscriptionState({
+    plan: 'Quarterly',
+    expiryDate: expiry,
+    now,
+  });
+  assert.equal(state.status, 'Expiring Soon');
+  assert.equal(state.remainingDays, 7);
+  assert.equal(subscriptionService.toIstDateKey(expiry), '2027-01-06');
+});
+
+test('syncAllSubscriptionStatuses includes legacy Student-only subscriptions and triggerSubscriptionSweepOnDemand uses lease lock', async (t) => {
+  const now = new Date('2026-12-30T06:00:00.000Z');
+  const legacySid = new mongoose.Types.ObjectId();
+
+  const origSubFind = Subscription.find;
+  const origSubSave = Subscription.prototype.save;
+  const origStudentFind = Student.find;
+  const origStudentUpdate = Student.findByIdAndUpdate;
+  const origAdminFindOne = AdminNotification.findOne;
+  const origAdminCreate = AdminNotification.create;
+  const origStudentNotifFindOne = StudentNotification.findOne;
+  const origStudentNotifCreate = StudentNotification.create;
+  const origLockUpdate = SubscriptionJobLock.findOneAndUpdate;
+  const origLockDelete = SubscriptionJobLock.deleteOne;
+
+  t.after(() => {
+    Subscription.find = origSubFind;
+    Subscription.prototype.save = origSubSave;
+    Student.find = origStudentFind;
+    Student.findByIdAndUpdate = origStudentUpdate;
+    AdminNotification.findOne = origAdminFindOne;
+    AdminNotification.create = origAdminCreate;
+    StudentNotification.findOne = origStudentNotifFindOne;
+    StudentNotification.create = origStudentNotifCreate;
+    SubscriptionJobLock.findOneAndUpdate = origLockUpdate;
+    SubscriptionJobLock.deleteOne = origLockDelete;
+  });
+
+  const adminCreated = [];
+  Subscription.find = async () => [];
+  Subscription.prototype.save = async function () {
+    if (!this._id) this._id = new mongoose.Types.ObjectId();
+    return this;
+  };
+  Student.find = () => ({
+    select: () => ({
+      lean: async () => [
+        {
+          _id: legacySid,
+          name: 'Legacy Student',
+          subscription: 'Quarterly',
+          subscriptionExpiresAt: new Date('2027-01-02T00:00:00.000Z'), // 3 days from 2026-12-30
+        },
+      ],
+    }),
+  });
+  Student.findByIdAndUpdate = async () => ({});
+  AdminNotification.findOne = () => ({ lean: async () => null });
+  AdminNotification.create = async (doc) => {
+    adminCreated.push(doc);
+    return { _id: new mongoose.Types.ObjectId(), ...doc };
+  };
+  StudentNotification.findOne = () => ({ lean: async () => null });
+  StudentNotification.create = async (doc) => ({ _id: new mongoose.Types.ObjectId(), ...doc });
+  SubscriptionJobLock.findOneAndUpdate = async (_q, update) => ({
+    _id: 'subscription-status-sweeper',
+    ownerId: update.$set.ownerId,
+  });
+  SubscriptionJobLock.deleteOne = async () => ({ deletedCount: 1 });
+
+  const res = await subscriptionSweeper.triggerSubscriptionSweepOnDemand({ now });
+  assert.equal(res.skipped, false);
+  assert.equal(res.legacySyncedCount, 1);
+  assert.equal(res.notificationsCreated, 1);
+  assert.equal(adminCreated[0].type, '3 Days Remaining');
+  assert.equal(adminCreated[0].dedupeKey, `${legacySid}:2027-01-02:3 Days Remaining`);
+});
+
+test('renewStudentSubscription auto-resolves prior 7/3/1-day and Expired notifications', async (t) => {
+  const sid = new mongoose.Types.ObjectId();
+  const now = new Date('2026-12-30T06:00:00.000Z');
+  const origSubFindOne = Subscription.findOne;
+  const origSubSave = Subscription.prototype.save;
+  const origStudentUpdate = Student.findByIdAndUpdate;
+  const origStudentFindById = Student.findById;
+  const origHistoryCreate = SubscriptionRenewalHistory.create;
+  const origAdminUpdateMany = AdminNotification.updateMany;
+  const origStudentNotifUpdateMany = StudentNotification.updateMany;
+  const origAdminFindOne = AdminNotification.findOne;
+  const origAdminCreate = AdminNotification.create;
+  const origStudentNotifFindOne = StudentNotification.findOne;
+  const origStudentNotifCreate = StudentNotification.create;
+
+  let adminResolveArgs = null;
+  let studentResolveArgs = null;
+
+  t.after(() => {
+    Subscription.findOne = origSubFindOne;
+    Subscription.prototype.save = origSubSave;
+    Student.findByIdAndUpdate = origStudentUpdate;
+    Student.findById = origStudentFindById;
+    SubscriptionRenewalHistory.create = origHistoryCreate;
+    AdminNotification.updateMany = origAdminUpdateMany;
+    StudentNotification.updateMany = origStudentNotifUpdateMany;
+    AdminNotification.findOne = origAdminFindOne;
+    AdminNotification.create = origAdminCreate;
+    StudentNotification.findOne = origStudentNotifFindOne;
+    StudentNotification.create = origStudentNotifCreate;
+  });
+
+  Subscription.findOne = async () => null;
+  Subscription.prototype.save = async function () {
+    if (!this._id) this._id = new mongoose.Types.ObjectId();
+    return this;
+  };
+  Student.findByIdAndUpdate = async () => ({});
+  Student.findById = () => ({ select: () => ({ lean: async () => ({ _id: sid, name: 'Renewed User' }) }) });
+  SubscriptionRenewalHistory.create = async (d) => d;
+  AdminNotification.updateMany = async (filter, update) => {
+    adminResolveArgs = { filter, update };
+    return { modifiedCount: 2 };
+  };
+  StudentNotification.updateMany = async (filter, update) => {
+    studentResolveArgs = { filter, update };
+    return { modifiedCount: 2 };
+  };
+  AdminNotification.findOne = () => ({ lean: async () => null });
+  AdminNotification.create = async (d) => ({ _id: new mongoose.Types.ObjectId(), ...d });
+  StudentNotification.findOne = () => ({ lean: async () => null });
+  StudentNotification.create = async (d) => ({ _id: new mongoose.Types.ObjectId(), ...d });
+
+  const out = await subscriptionService.renewStudentSubscription(
+    sid,
+    { plan: 'Quarterly', paymentStatus: 'Paid' },
+    now
+  );
+  assert.equal(out.activated, true);
+  assert.equal(String(adminResolveArgs.filter.studentId), String(sid));
+  assert.equal(adminResolveArgs.filter.isRead, false);
+  assert.equal(adminResolveArgs.update.$set.isRead, true);
+  assert.equal(adminResolveArgs.update.$set['metadata.superseded'], true);
+  assert.equal(studentResolveArgs.update.$set['metadata.supersededReason'], 'renewed');
+});
+
+test('markNotificationRead populates studentId, subscriptionId, courseName, and planName', async (t) => {
+  const nid = new mongoose.Types.ObjectId();
+  const sid = new mongoose.Types.ObjectId();
+  const subId = new mongoose.Types.ObjectId();
+  const cid = new mongoose.Types.ObjectId();
+
+  const origUpdate = AdminNotification.findByIdAndUpdate;
+  const origCount = AdminNotification.countDocuments;
+  const origCourseFind = Course.find;
+
+  t.after(() => {
+    AdminNotification.findByIdAndUpdate = origUpdate;
+    AdminNotification.countDocuments = origCount;
+    Course.find = origCourseFind;
+  });
+
+  AdminNotification.findByIdAndUpdate = () => {
+    const chain = {
+      populate() { return chain; },
+      async lean() {
+        return {
+          _id: nid,
+          type: '3 Days Remaining',
+          studentId: { _id: sid, name: 'Riya Patel', email: 'riya@example.com', courseRef: cid },
+          subscriptionId: { _id: subId, plan: 'Half Yearly', expiryDate: new Date('2027-01-02T00:00:00.000Z') },
+          title: 'Subscription Reminder: 3 Days Remaining',
+          message: 'Riya Patel: 3 Days Remaining',
+          isRead: true,
+        };
+      },
+    };
+    return chain;
+  };
+  Course.find = () => ({
+    select: () => ({ lean: async () => [{ _id: cid, title: 'Organon Mastery' }] }),
+  });
+  AdminNotification.countDocuments = async () => 0;
+
+  const res = makeRes();
+  await controller.markNotificationRead({ params: { id: String(nid) } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.data.studentId, String(sid));
+  assert.equal(res.body.data.studentName, 'Riya Patel');
+  assert.equal(res.body.data.studentEmail, 'riya@example.com');
+  assert.equal(res.body.data.courseName, 'Organon Mastery');
+  assert.equal(res.body.data.planName, 'Half Yearly');
+  assert.equal(res.body.data.isRead, true);
 });

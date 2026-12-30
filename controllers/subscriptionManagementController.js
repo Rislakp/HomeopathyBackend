@@ -10,8 +10,10 @@ const {
   upsertStudentSubscription,
   renewStudentSubscription,
   computeSubscriptionState,
+  startOfIstDayUtcMs,
 } = require('../services/subscriptionService');
 const { createSubscriptionNotification } = require('../services/notificationService');
+const { triggerSubscriptionSweepOnDemand } = require('../services/subscriptionSweeper');
 
 async function resolveStudentDoc(studentIdOrUserId) {
   if (!studentIdOrUserId || !mongoose.Types.ObjectId.isValid(studentIdOrUserId)) return null;
@@ -312,9 +314,12 @@ function computeDaysExpired(expiresAt, now = new Date()) {
   if (!expiresAt) return null;
   const parsed = new Date(expiresAt);
   if (Number.isNaN(parsed.getTime())) return null;
-  const diffMs = now.getTime() - parsed.getTime();
-  if (diffMs < 0) return null;
-  return Math.floor(diffMs / (24 * 60 * 60 * 1000));
+  if (now.getTime() < parsed.getTime()) return null;
+  const MS_PER_DAY = 24 * 60 * 60 * 1000;
+  return Math.max(
+    0,
+    Math.round((startOfIstDayUtcMs(now) - startOfIstDayUtcMs(parsed)) / MS_PER_DAY)
+  );
 }
 
 function hydrateAdminNotification(doc, courseTitleMap = new Map()) {
@@ -384,6 +389,9 @@ function hydrateAdminNotification(doc, courseTitleMap = new Map()) {
 // 10. GET /api/admin/notifications
 exports.getAdminNotifications = async (req, res) => {
   try {
+    if (String(req.query.refresh || '').toLowerCase() === 'true') {
+      await triggerSubscriptionSweepOnDemand().catch(() => {});
+    }
     const requestedBucketOrType = req.query.bucket ?? req.query.type;
     const resolvedType = resolveExpiryNotificationType(requestedBucketOrType);
 
@@ -562,14 +570,36 @@ exports.markNotificationRead = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ success: false, message: 'Invalid notification ID.' });
     }
-    const updated = await AdminNotification.findByIdAndUpdate(
+    let query = AdminNotification.findByIdAndUpdate(
       req.params.id,
       { $set: { isRead: true, readAt: new Date() } },
       { new: true }
     );
+    if (query && typeof query.populate === 'function') {
+      query = query.populate('studentId', 'name email course preferredCourse courseRef');
+    }
+    if (query && typeof query.populate === 'function') {
+      query = query.populate('subscriptionId', 'plan expiryDate status remainingDays');
+    }
+    const updated =
+      query && typeof query.lean === 'function' ? await query.lean() : await query;
     if (!updated) {
       return res.status(404).json({ success: false, message: 'Notification not found.' });
     }
+
+    const courseTitleMap = new Map();
+    const courseRef = updated?.studentId?.courseRef;
+    if (courseRef && mongoose.Types.ObjectId.isValid(String(courseRef)) && typeof Course.find === 'function') {
+      try {
+        const courseDocs = await Course.find({ _id: { $in: [courseRef] } })
+          .select('title name')
+          .lean();
+        for (const c of courseDocs || []) {
+          courseTitleMap.set(String(c._id), (c.title || c.name || '').trim());
+        }
+      } catch (_) {}
+    }
+
     const unreadCount = await AdminNotification.countDocuments({
       type: { $in: EXPIRY_NOTIFICATION_TYPES },
       isRead: false,
@@ -577,7 +607,7 @@ exports.markNotificationRead = async (req, res) => {
     return res.status(200).json({
       success: true,
       unreadCount,
-      data: hydrateAdminNotification(updated),
+      data: hydrateAdminNotification(updated, courseTitleMap),
     });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
